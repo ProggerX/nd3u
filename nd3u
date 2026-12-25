@@ -1,0 +1,2068 @@
+#!/usr/bin/env python3
+"""nd3u — a rofi-like Navidrome album popup.
+
+On Wayland the album picker is a layer-shell popup (centered, undecorated).
+Logging in / server settings use a regular window. The first launch saves
+credentials to $XDG_CONFIG_HOME/nd3u/config.json with mode 0600.
+
+Drag an album cover into a music player to drop a playable M3U containing
+authenticated Navidrome stream URLs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import warnings
+import weakref
+from pathlib import Path
+from typing import Any, Callable
+
+from nd3u_core import (
+    APP_NAME,
+    APP_VERSION,
+    ApiClient,
+    ApiError,
+    ConfigError,
+    DEFAULT_COVER_SIZE,
+    Nd3uError,
+    album_artist,
+    album_name,
+    album_search_text,
+    album_year,
+    atomic_write_bytes,
+    build_m3u,
+    clean_line,
+    config_from_session,
+    cover_cache_key,
+    credentials_complete,
+    default_cache_dir,
+    default_config_path,
+    ensure_private_dir,
+    load_config,
+    load_tracked_shares,
+    normalize_server,
+    prune_drop_files,
+    resolve_env_credentials,
+    save_config,
+    save_tracked_shares,
+    share_expiry,
+    share_ttl_hours,
+    shares_state_path,
+    stored_credentials_complete,
+    tokens_for_credentials,
+    write_m3u_file,
+)
+
+CARD_WIDTH = 108
+COVER_SIZE = 108
+COVER_RADIUS = 6.0
+DRAG_ICON_SIZE = 88
+PANEL_WIDTH = 740
+PANEL_HEIGHT = 640
+
+
+def _debug(*args: Any) -> None:
+    if os.environ.get("ND3U_DEBUG"):
+        print("[nd3u]", *args, file=sys.stderr)
+
+
+def _short_path(path: Path) -> str:
+    try:
+        raw = str(path)
+        home = str(Path.home())
+        if raw == home:
+            return "~"
+        if raw.startswith(home + os.sep):
+            return "~" + raw[len(home) :]
+    except Exception:
+        pass
+    return str(path)
+
+
+def _copy_to_clipboard(text: str) -> tuple[bool, str]:
+    """Copy UTF-8 text to the clipboard using the first working tool."""
+    candidates: list[list[str]] = []
+    if os.environ.get("WAYLAND_DISPLAY"):
+        candidates.append(["wl-copy"])
+    candidates.extend(
+        [
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+            ["wl-copy"],
+            ["pbcopy"],
+            ["clip.exe"],
+        ]
+    )
+    errors: list[str] = []
+    seen: set[tuple[str, ...]] = set()
+    payload = text.encode("utf-8")
+    for cmd in candidates:
+        key = tuple(cmd)
+        if key in seen:
+            continue
+        seen.add(key)
+        if shutil.which(cmd[0]) is None:
+            continue
+        try:
+            # stdout/stderr must not be pipes: wl-copy and xclip fork a child
+            # that keeps owning the selection and inherits open descriptors.
+            # Capturing a pipe would make us wait for that child until timeout.
+            proc = subprocess.run(
+                cmd,
+                input=payload,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        except Exception as exc:
+            errors.append(f"{cmd[0]}: {exc}")
+            continue
+        if proc.returncode == 0:
+            return True, cmd[0]
+        errors.append(f"{cmd[0]}: exit {proc.returncode}")
+    if not errors:
+        return False, "install wl-clipboard or xclip"
+    return False, "; ".join(errors)
+
+
+# ---------------------------------------------------------------------------
+# CLI helper modes (no GTK import needed)
+
+
+def _cli_api() -> ApiClient | None:
+    cfg_path = default_config_path()
+    try:
+        cfg = load_config(cfg_path)
+    except ConfigError as exc:
+        print(f"nd3u: {exc}", file=sys.stderr)
+        return None
+    creds, _ = resolve_env_credentials(cfg)
+    if not credentials_complete(creds):
+        print(
+            f"nd3u: not configured. Run nd3u once to set up credentials (config: {cfg_path}).",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        server = normalize_server(creds["server"])
+    except ValueError as exc:
+        print(f"nd3u: {exc}", file=sys.stderr)
+        return None
+    tokens = tokens_for_credentials(cfg, server, creds["username"], creds["password"]) or {}
+    api = ApiClient(
+        server,
+        creds["username"],
+        creds["password"],
+        token=tokens.get("token"),
+        subsonic_salt=tokens.get("subsonic_salt"),
+        subsonic_token=tokens.get("subsonic_token"),
+    )
+    try:
+        api.login()
+    except Nd3uError as exc:
+        print(f"nd3u: {exc}", file=sys.stderr)
+        return None
+    # First launch via env vars: persist credentials. Also refresh cached tokens
+    # when the stored credentials were used unchanged.
+    if tokens or not stored_credentials_complete(cfg):
+        try:
+            save_config(config_from_session(api), cfg_path)
+        except Exception as exc:
+            print(f"nd3u: warning: could not save config: {exc}", file=sys.stderr)
+    return api
+
+
+def _cli_list_albums() -> int:
+    api = _cli_api()
+    if api is None:
+        return 1
+    try:
+        albums = api.get_albums()
+    except Nd3uError as exc:
+        print(f"nd3u: {exc}", file=sys.stderr)
+        return 1
+    for album in albums:
+        fields = [
+            str(album.get("id") or ""),
+            album_artist(album),
+            album_name(album),
+            album_year(album),
+            str(album.get("songCount") or ""),
+        ]
+        print("\t".join(f.replace("\t", " ").replace("\n", " ") for f in fields))
+    return 0
+
+
+def _cli_print_m3u(album_id: str) -> int:
+    api = _cli_api()
+    if api is None:
+        return 1
+    try:
+        album = api.get_album(album_id)
+        tracks = api.get_album_tracks(album_id)
+        text = build_m3u(album, tracks, api)
+    except Nd3uError as exc:
+        print(f"nd3u: {exc}", file=sys.stderr)
+        return 1
+    sys.stdout.write(text)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Layer-shell preload (must happen before GI / GTK loads libwayland)
+
+
+def _wants_wayland_layer_shell(args: argparse.Namespace) -> bool:
+    if args.window or os.environ.get("ND3U_LAYER_SHELL", "1") == "0":
+        return False
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        return False
+    backend = os.environ.get("GDK_BACKEND", "")
+    if backend and "wayland" not in backend:
+        return False
+    return True
+
+
+def _preload_layer_shell_library() -> bool:
+    """Load libgtk4-layer-shell before libwayland / GI are pulled in.
+
+    gtk4-layer-shell interposes libwayland symbols. GObject Introspection loads
+    libwayland first unless we dlopen gtk4-layer-shell before importing gi.
+    """
+    from ctypes import CDLL, util
+
+    candidates: list[str] = []
+    env_lib = os.environ.get("ND3U_LAYER_SHELL_LIB")
+    if env_lib:
+        candidates.append(env_lib)
+    for entry in os.environ.get("GI_TYPELIB_PATH", "").split(":"):
+        if not entry:
+            continue
+        try:
+            typelib_dir = Path(entry)
+            if not (typelib_dir / "Gtk4LayerShell-1.0.typelib").exists():
+                continue
+            libdir = typelib_dir.parent
+            for name in ("libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0"):
+                path = libdir / name
+                if path.exists():
+                    candidates.append(str(path))
+        except OSError:
+            pass
+    candidates.extend(["libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0"])
+    found = util.find_library("gtk4-layer-shell")
+    if found:
+        candidates.append(found)
+    seen: set[str] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            CDLL(candidate)
+            _debug("preloaded gtk4-layer-shell:", candidate)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+# ---------------------------------------------------------------------------
+# GTK4 / libadwaita UI
+
+
+def gui_main(args: argparse.Namespace) -> int:
+    layer_preloaded = _preload_layer_shell_library() if _wants_wayland_layer_shell(args) else False
+
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("GdkPixbuf", "2.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gsk, Gtk, Pango
+
+    Adw.init()
+    GRAPHENE_GSK = (Graphene, Gsk)
+    # GTK 4.24 changed GtkDragSource::prepare from returning a boolean (with
+    # source.set_content()) to returning the GdkContentProvider directly.
+    PREPARE_RETURNS_PROVIDER = (Gtk.get_major_version(), Gtk.get_minor_version()) >= (4, 24)
+
+    def on_main(callback: Callable[..., None], *cb_args: Any) -> None:
+        def run() -> bool:
+            try:
+                callback(*cb_args)
+            except Exception:
+                traceback.print_exc()
+            return GLib.SOURCE_REMOVE
+
+        GLib.idle_add(run)
+
+    def make_content_provider(path: Path, m3u_text: str):
+        """Offer the dropped playlist as a file, a URI list, raw M3U and text."""
+        gfile = Gio.File.new_for_path(str(path))
+        data = m3u_text.encode("utf-8")
+        file_list = Gdk.FileList.new_from_list([gfile])
+        uri_line = (gfile.get_uri() + "\r\n").encode("utf-8")
+        providers = [
+            Gdk.ContentProvider.new_for_value(file_list),
+            Gdk.ContentProvider.new_for_bytes("text/uri-list", GLib.Bytes.new(uri_line)),
+            Gdk.ContentProvider.new_for_bytes("audio/x-mpegurl", GLib.Bytes.new(data)),
+            Gdk.ContentProvider.new_for_bytes("audio/mpegurl", GLib.Bytes.new(data)),
+            Gdk.ContentProvider.new_for_bytes("text/plain;charset=utf-8", GLib.Bytes.new(data)),
+        ]
+        return Gdk.ContentProvider.new_union(providers)
+
+    CSS = b"""
+window.nd3u-window {
+    background-color: transparent;
+}
+.nd3u-panel {
+    background-color: @window_bg_color;
+    color: @window_fg_color;
+    border: 1px solid alpha(@window_fg_color, 0.16);
+    border-radius: 8px;
+}
+.nd3u-search-row {
+    border-bottom: 1px solid alpha(@window_fg_color, 0.12);
+}
+.nd3u-search-row:focus-within {
+    border-bottom-color: alpha(@accent_bg_color, 0.85);
+}
+entry.nd3u-search,
+entry.nd3u-search:focus,
+entry.nd3u-search:focus-within {
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+    outline: none;
+    padding: 7px 8px 7px 12px;
+    min-height: 20px;
+    font-size: 10.5pt;
+    color: @window_fg_color;
+}
+entry.nd3u-search selection {
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+}
+checkbutton.share-toggle {
+    padding: 0 10px 0 2px;
+    font-size: 9pt;
+    color: alpha(@window_fg_color, 0.62);
+}
+checkbutton.share-toggle:checked {
+    color: @window_fg_color;
+}
+scrolledwindow.nd3u-grid,
+scrolledwindow.nd3u-grid > viewport {
+    background-color: transparent;
+}
+flowbox.album-flow,
+flowbox.album-flow > flowboxchild {
+    background-color: transparent;
+    padding: 0;
+    outline: none;
+    border-radius: 0;
+}
+flowbox.album-flow > flowboxchild:selected {
+    background-color: transparent;
+    color: inherit;
+}
+.album-card {
+    padding: 0;
+    background: none;
+}
+.cover-frame {
+    background-color: alpha(@window_fg_color, 0.07);
+    border-radius: 6px;
+}
+.album-card.selected .cover-frame {
+    outline: 2px solid @accent_bg_color;
+    outline-offset: 1px;
+}
+.album-card.dragging {
+    opacity: 0.45;
+}
+.cover-placeholder-icon {
+    color: alpha(@window_fg_color, 0.42);
+}
+.album-title {
+    font-size: 9.5pt;
+    font-weight: 500;
+}
+.album-artist {
+    font-size: 8.5pt;
+}
+.album-card.selected .album-title {
+    color: @accent_color;
+}
+.nd3u-heading {
+    font-size: 12pt;
+    font-weight: 700;
+}
+.nd3u-empty {
+    font-size: 10.5pt;
+    color: alpha(@window_fg_color, 0.5);
+}
+.nd3u-hint {
+    font-size: 8pt;
+    color: alpha(@window_fg_color, 0.5);
+}
+"""
+
+    def install_css() -> None:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+    class Session:
+        def __init__(self, api: ApiClient, config: dict[str, Any], persist: bool):
+            self.api = api
+            self.config = config
+            self.persist = persist
+
+    def paint_cover(snapshot: Any, texture: Any, width: float, height: float, radius: float) -> None:
+        """Paint a center-cropped cover texture at an arbitrary size."""
+        if texture is None or width <= 0 or height <= 0:
+            return
+        tex_w = texture.get_width()
+        tex_h = texture.get_height()
+        if tex_w <= 0 or tex_h <= 0:
+            return
+        Graphene, Gsk = GRAPHENE_GSK
+        scale = max(width / tex_w, height / tex_h)
+        draw_w = tex_w * scale
+        draw_h = tex_h * scale
+        tex_rect = Graphene.Rect()
+        tex_rect.init((width - draw_w) / 2.0, (height - draw_h) / 2.0, draw_w, draw_h)
+        bounds = Graphene.Rect()
+        bounds.init(0.0, 0.0, float(width), float(height))
+        clip = Gsk.RoundedRect()
+        clip.init_from_rect(bounds, radius)
+        snapshot.push_rounded_clip(clip)
+        snapshot.append_scaled_texture(texture, Gsk.ScalingFilter.TRILINEAR, tex_rect)
+        snapshot.pop()
+
+    class CoverImage(Gtk.Widget):
+        """Square center-cropped cover texture with modest rounded corners."""
+
+        def __init__(self, size: int, radius: float):
+            super().__init__()
+            self._radius = radius
+            self._texture: Any = None
+            self.set_size_request(size, size)
+            self.set_halign(Gtk.Align.CENTER)
+            self.set_valign(Gtk.Align.CENTER)
+
+        def set_texture(self, texture: Any) -> None:
+            self._texture = texture
+            self.queue_draw()
+
+        def do_snapshot(self, snapshot: Any) -> None:
+            paint_cover(
+                snapshot,
+                self._texture,
+                float(self.get_width()),
+                float(self.get_height()),
+                self._radius,
+            )
+
+    class DragCover(GObject.Object, Gdk.Paintable):
+        """Small fixed-size cover paintable used as the drag icon.
+
+        Cover textures can be much larger than their grid tile (some servers
+        return 1024px originals), so the drag icon must never use the raw
+        texture size directly.
+        """
+
+        def __init__(self, texture: Any, size: int, radius: float):
+            super().__init__()
+            self._texture = texture
+            self._size = size
+            self._radius = radius
+
+        def do_get_current_image(self) -> Any:
+            return self
+
+        def do_get_flags(self) -> Any:
+            return Gdk.PaintableFlags(0)
+
+        def do_get_intrinsic_width(self) -> int:
+            return self._size
+
+        def do_get_intrinsic_height(self) -> int:
+            return self._size
+
+        def do_get_intrinsic_aspect_ratio(self) -> float:
+            return 1.0
+
+        def do_snapshot(self, snapshot: Any, width: float, height: float) -> None:
+            w = float(width) if width and width > 0 else float(self._size)
+            h = float(height) if height and height > 0 else float(self._size)
+            paint_cover(snapshot, self._texture, w, h, self._radius)
+
+    class AlbumCard(Gtk.Box):
+        """Flat album tile in the grid; also a drag source for its M3U."""
+
+        def __init__(self, picker: "PickerWindow", album: dict[str, Any]):
+            super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            self.picker = picker
+            self.album = album
+            self.cover_texture = None
+            self._drag_path: Path | None = None
+            self._drag_paintable: Any = None
+            self._drag_xy = (60.0, 60.0)
+
+            self.set_size_request(CARD_WIDTH, -1)
+            self.set_halign(Gtk.Align.CENTER)
+            self.set_valign(Gtk.Align.START)
+            self.add_css_class("album-card")
+            self.set_tooltip_text("Drag to a player to open this album as an M3U playlist")
+            try:
+                self.set_cursor(Gdk.Cursor.new_from_name("grab", None))
+            except Exception:
+                pass
+
+            artist = album_artist(album)
+            name = album_name(album)
+            self.haystack = album_search_text(album)
+
+            cover = Gtk.Box()
+            cover.add_css_class("cover-frame")
+            cover.set_size_request(COVER_SIZE, COVER_SIZE)
+            cover.set_halign(Gtk.Align.CENTER)
+            overlay = Gtk.Overlay()
+            overlay.set_size_request(COVER_SIZE, COVER_SIZE)
+            cover.append(overlay)
+
+            self._placeholder = Gtk.Box()
+            self._placeholder.set_size_request(COVER_SIZE, COVER_SIZE)
+            placeholder_icon = Gtk.Image.new_from_icon_name("folder-music-symbolic")
+            placeholder_icon.set_pixel_size(28)
+            placeholder_icon.add_css_class("cover-placeholder-icon")
+            placeholder_icon.set_halign(Gtk.Align.CENTER)
+            placeholder_icon.set_valign(Gtk.Align.CENTER)
+            self._placeholder.append(placeholder_icon)
+            overlay.set_child(self._placeholder)
+
+            self._picture = CoverImage(COVER_SIZE, COVER_RADIUS)
+            overlay.add_overlay(self._picture)
+            self.append(cover)
+
+            title_label = Gtk.Label(label=name)
+            title_label.set_xalign(0.0)
+            title_label.set_halign(Gtk.Align.FILL)
+            title_label.set_wrap(True)
+            title_label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            title_label.set_lines(2)
+            title_label.set_ellipsize(Pango.EllipsizeMode.END)
+            title_label.set_max_width_chars(12)
+            title_label.add_css_class("album-title")
+            self.append(title_label)
+
+            artist_label = Gtk.Label(label=artist)
+            artist_label.set_xalign(0.0)
+            artist_label.set_halign(Gtk.Align.FILL)
+            artist_label.set_ellipsize(Pango.EllipsizeMode.END)
+            artist_label.set_max_width_chars(14)
+            artist_label.add_css_class("album-artist")
+            artist_label.add_css_class("dim-label")
+            self.append(artist_label)
+
+            motion = Gtk.EventControllerMotion()
+            motion.connect("enter", self._on_enter)
+            self.add_controller(motion)
+
+            drag_source = Gtk.DragSource.new()
+            drag_source.set_actions(Gdk.DragAction.COPY)
+            drag_source.connect("prepare", self._on_drag_prepare)
+            drag_source.connect("drag-begin", self._on_drag_begin)
+            drag_source.connect("drag-end", self._on_drag_end)
+            self.add_controller(drag_source)
+
+            ref = weakref.ref(self)
+
+            def cover_done(texture: Any) -> None:
+                card = ref()
+                if card is not None:
+                    card.set_texture(texture)
+
+            picker.request_cover(album, cover_done)
+
+        def set_texture(self, texture: Any) -> None:
+            if texture is None:
+                return
+            self.cover_texture = texture
+            self._picture.set_texture(texture)
+            self._placeholder.set_visible(False)
+
+        def set_selected(self, selected: bool) -> None:
+            if selected:
+                self.add_css_class("selected")
+            else:
+                self.remove_css_class("selected")
+
+        def _on_enter(self, _controller: Any, _x: float, _y: float) -> None:
+            self.picker.prefetch_tracks(self.album)
+
+        def _on_drag_prepare(self, source: Any, x: float, y: float) -> Any:
+            try:
+                use_share = self.picker.share_check.get_active()
+                m3u_text = self.picker.prepare_m3u_sync(self.album, use_share)
+                path = write_m3u_file(self.album, m3u_text, self.picker.drops_dir)
+                provider = make_content_provider(path, m3u_text)
+                self.picker.app.persist_session(self.picker.session)
+            except Exception as exc:
+                self.picker.show_toast(f"Couldn't prepare M3U: {exc}")
+                return None if PREPARE_RETURNS_PROVIDER else False
+            self._drag_path = path
+            self._drag_xy = (float(x), float(y))
+            _debug("drag prepared:", "share" if use_share else "private", path)
+            if PREPARE_RETURNS_PROVIDER:
+                return provider
+            source.set_content(provider)
+            return True
+
+        def _on_drag_begin(self, source: Any, _drag: Any) -> None:
+            self.add_css_class("dragging")
+            texture = self.cover_texture
+            if texture is not None:
+                x, y = self._drag_xy
+                paintable = DragCover(texture, DRAG_ICON_SIZE, COVER_RADIUS)
+                self._drag_paintable = paintable
+                scale = DRAG_ICON_SIZE / float(COVER_SIZE)
+                hot_x = max(0, min(DRAG_ICON_SIZE, int(round(x * scale))))
+                hot_y = max(0, min(DRAG_ICON_SIZE, int(round(y * scale))))
+                source.set_icon(paintable, hot_x, hot_y)
+
+        def _on_drag_end(self, _source: Any, _drag: Any, _delete: bool) -> None:
+            self.remove_css_class("dragging")
+            self._drag_path = None
+            self._drag_paintable = None
+
+    class SetupWindow(Adw.ApplicationWindow):
+        """Regular decorated window used for first-run login and server settings."""
+
+        def __init__(
+            self,
+            app: "Nd3uApplication",
+            *,
+            editing: bool,
+            server: str,
+            username: str,
+            password: str,
+            fallback_password: str,
+            error: str | None,
+        ):
+            super().__init__(application=app)
+            self.app = app
+            self.editing = editing
+            self._done = False
+            self._busy = False
+            self._fallback_password = fallback_password
+            self._submit_serial = 0
+
+            self.set_title("Navidrome")
+            self.set_default_size(420, 480)
+            self.set_resizable(False)
+
+            header = Adw.HeaderBar()
+            header.set_title_widget(Adw.WindowTitle(title="Navidrome"))
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            outer.set_hexpand(True)
+            outer.set_vexpand(True)
+            outer.set_halign(Gtk.Align.FILL)
+            outer.set_valign(Gtk.Align.FILL)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            box.set_halign(Gtk.Align.CENTER)
+            box.set_valign(Gtk.Align.CENTER)
+            box.set_vexpand(True)
+            box.set_size_request(340, -1)
+
+            title = Gtk.Label(label="Server settings" if editing else "Connect to Navidrome")
+            title.add_css_class("nd3u-heading")
+            box.append(title)
+
+            desc = Gtk.Label(
+                label=(
+                    "Leave the password blank to keep the saved one."
+                    if editing
+                    else "Credentials are saved locally with owner-only permissions."
+                )
+            )
+            desc.set_wrap(True)
+            desc.set_justify(Gtk.Justification.CENTER)
+            desc.set_max_width_chars(42)
+            desc.add_css_class("dim-label")
+            box.append(desc)
+
+            group = Adw.PreferencesGroup()
+            group.set_size_request(340, -1)
+            self.server = Adw.EntryRow()
+            self.server.set_title("Server URL")
+            self.server.set_text(server or "")
+            self.user = Adw.EntryRow()
+            self.user.set_title("Username")
+            self.user.set_text(username or "")
+            self.password = Adw.PasswordEntryRow()
+            self.password.set_title("Password (blank = keep current)" if editing else "Password")
+            self.password.set_text(password or "")
+            for row in (self.server, self.user, self.password):
+                try:
+                    row.set_show_apply_button(False)
+                except Exception:
+                    pass
+                row.connect("apply", self._on_activate)
+                row.connect("entry-activated", self._on_activate)
+                group.add(row)
+            box.append(group)
+
+            self.error_label = Gtk.Label()
+            self.error_label.set_wrap(True)
+            self.error_label.set_justify(Gtk.Justification.CENTER)
+            self.error_label.set_max_width_chars(42)
+            self.error_label.add_css_class("error")
+            self.error_label.set_visible(False)
+            box.append(self.error_label)
+
+            buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            buttons.set_halign(Gtk.Align.CENTER)
+            self.cancel_button = Gtk.Button(label="Cancel")
+            self.cancel_button.set_visible(editing)
+            self.cancel_button.connect("clicked", lambda *_: self._cancel())
+            buttons.append(self.cancel_button)
+            self.connect_button = Gtk.Button(label="Save" if editing else "Connect")
+            self.connect_button.add_css_class("suggested-action")
+            self.connect_button.set_size_request(120, -1)
+            self.connect_button.connect("clicked", lambda *_: self._submit())
+            buttons.append(self.connect_button)
+            self.spinner = Gtk.Spinner()
+            self.spinner.set_size_request(18, 18)
+            self.spinner.set_visible(False)
+            buttons.append(self.spinner)
+            box.append(buttons)
+
+            hint = Gtk.Label(label=f"{_short_path(default_config_path())} · mode 600")
+            hint.add_css_class("nd3u-hint")
+            box.append(hint)
+
+            outer.append(box)
+            toolbar = Adw.ToolbarView()
+            toolbar.add_top_bar(header)
+            toolbar.set_content(outer)
+            self.set_content(toolbar)
+
+            if error:
+                self._set_error(error)
+            self.connect("close-request", self._on_close_request)
+            key_controller = Gtk.EventControllerKey.new()
+            key_controller.connect("key-pressed", self._on_key)
+            self.add_controller(key_controller)
+            GLib.idle_add(self._focus_idle)
+
+        def _on_key(self, _controller: Any, keyval: int, _keycode: int, state: int) -> bool:
+            if keyval == Gdk.KEY_Escape and not (
+                state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK)
+            ):
+                if self.editing:
+                    self._cancel()
+                else:
+                    self.close()
+                return True
+            return False
+
+        def _focus_idle(self) -> bool:
+            if self._done:
+                return GLib.SOURCE_REMOVE
+            if not self.server.get_text():
+                self.server.grab_focus()
+            elif not self.user.get_text():
+                self.user.grab_focus()
+            else:
+                self.password.grab_focus()
+            return GLib.SOURCE_REMOVE
+
+        def _set_error(self, message: str | None) -> None:
+            if message:
+                self.error_label.set_text(message)
+                self.error_label.set_visible(True)
+            else:
+                self.error_label.set_text("")
+                self.error_label.set_visible(False)
+
+        def _set_busy(self, busy: bool) -> None:
+            self._busy = busy
+            for row in (self.server, self.user, self.password):
+                row.set_sensitive(not busy)
+            self.connect_button.set_sensitive(not busy)
+            self.cancel_button.set_sensitive(not busy)
+            if busy:
+                self.spinner.set_visible(True)
+                self.spinner.start()
+                self.connect_button.set_label("Saving…" if self.editing else "Connecting…")
+            else:
+                self.spinner.stop()
+                self.spinner.set_visible(False)
+                self.connect_button.set_label("Save" if self.editing else "Connect")
+
+        def _on_activate(self, *_args: Any) -> None:
+            self._submit()
+
+        def _submit(self) -> None:
+            if self._busy or self._done:
+                return
+            server_raw = self.server.get_text()
+            username = self.user.get_text().strip()
+            password = self.password.get_text()
+            if self.editing and not password:
+                password = self._fallback_password
+            try:
+                server = normalize_server(server_raw)
+            except ValueError as exc:
+                self._set_error(str(exc))
+                return
+            if not username:
+                self._set_error("Username is required.")
+                return
+            if not password:
+                self._set_error("Password is required.")
+                return
+            self._set_error(None)
+            self._set_busy(True)
+            self._submit_serial += 1
+            serial = self._submit_serial
+
+            def work() -> tuple[ApiClient | None, Exception | None]:
+                api = ApiClient(server, username, password)
+                try:
+                    api.login()
+                    return api, None
+                except Exception as exc:
+                    return None, exc
+
+            def done(fut: Any) -> None:
+                try:
+                    api, err = fut.result()
+                except Exception as exc:
+                    api, err = None, exc
+                on_main(self._finished, serial, api, err)
+
+            try:
+                self.app.api_executor.submit(work).add_done_callback(done)
+            except RuntimeError:
+                pass
+
+        def _finished(self, serial: int, api: ApiClient | None, err: Exception | None) -> None:
+            if self._done or serial != self._submit_serial:
+                return
+            if err is not None or api is None:
+                self._set_busy(False)
+                self._set_error(str(err) if err is not None else "Could not connect.")
+                return
+            self.app.on_setup_success(api, self)
+
+        def finish_success(self) -> None:
+            self._done = True
+
+        def _cancel(self) -> None:
+            if self._busy or self._done:
+                return
+            self._done = True
+            self.app.on_setup_closed(self)
+            self.destroy()
+
+        def _on_close_request(self, *_args: Any) -> bool:
+            if not self._done:
+                self._done = True
+                self.app.on_setup_closed(self)
+            return False
+
+    class PickerWindow(Adw.ApplicationWindow):
+        """Rofi-like album picker: layer-shell popup on Wayland."""
+
+        def __init__(self, app: "Nd3uApplication", cli_args: argparse.Namespace, session: Session):
+            super().__init__(application=app)
+            self.app = app
+            self.cli_args = cli_args
+            self.session = session
+            self.api = session.api
+            self._destroyed = False
+            self.cache_dir = default_cache_dir()
+            self.covers_dir = self.cache_dir / "covers"
+            self.drops_dir = self.cache_dir / "drops"
+            ensure_private_dir(self.covers_dir)
+            ensure_private_dir(self.drops_dir)
+            prune_drop_files(self.drops_dir)
+
+            self.cover_executor = app.cover_executor
+            self.api_executor = app.api_executor
+
+            self.generation = 0
+            self.mode = "loading"
+            self.cards: list[AlbumCard] = []
+            self.search_tokens: list[str] = []
+            self.track_cache: dict[str, list[dict[str, Any]]] = {}
+            self.track_loading: set[str] = set()
+            self.track_failed: dict[str, float] = {}
+            self.cover_cache: dict[str, Any] = {}
+            self.covers_loading: set[str] = set()
+            self.cover_waiters: dict[str, list[Callable[[Any], None]]] = {}
+
+            # Sharing state. Shares are short-lived and tracked in shares.json
+            # so expired ones created by nd3u can be deleted on a later launch.
+            self.share_lock = threading.RLock()
+            self.share_ttl_hours = share_ttl_hours()
+            self.shares_path = shares_state_path(self.cache_dir)
+            self.tracked_shares = load_tracked_shares(self.shares_path)
+            self.share_cache: dict[str, dict[str, Any]] = {}
+            self._activation_busy = False
+            self._prefetch_timeout_id = 0
+            self._cleanup_started = False
+
+            self.set_title("nd3u")
+            self.set_default_size(PANEL_WIDTH, PANEL_HEIGHT)
+            self.set_decorated(False)
+            self.add_css_class("nd3u-window")
+
+            self.LS = self._detect_layer_shell()
+            self._build_ui()
+            if self.LS is not None:
+                try:
+                    self._configure_layer_shell()
+                except Exception as exc:
+                    _debug("layer shell setup failed:", exc)
+                    self.LS = None
+            self.connect("close-request", self._on_close_request)
+            self._cleanup_expired_shares_async()
+            self._load_albums(clear_search=True)
+
+        # -- layer shell -----------------------------------------------------
+
+        def _detect_layer_shell(self) -> Any:
+            if not layer_preloaded:
+                return None
+            display = Gdk.Display.get_default()
+            if display is None:
+                return None
+            try:
+                name = (display.get_name() or "").lower()
+            except Exception:
+                name = ""
+            if "wayland" not in name:
+                return None
+            try:
+                gi.require_version("Gtk4LayerShell", "1.0")
+                from gi.repository import Gtk4LayerShell
+
+                if not Gtk4LayerShell.is_supported():
+                    _debug("gtk4-layer-shell reports unsupported compositor")
+                    return None
+                return Gtk4LayerShell
+            except Exception as exc:
+                _debug("gtk4-layer-shell unavailable:", exc)
+                return None
+
+        def _configure_layer_shell(self) -> None:
+            LS = self.LS
+            display = Gdk.Display.get_default()
+            width, height = PANEL_WIDTH, PANEL_HEIGHT
+            try:
+                monitor = display.get_monitors().get_item(0)
+                if monitor is not None:
+                    geo = monitor.get_geometry()
+                    if geo.width > 0 and geo.height > 0:
+                        width = min(PANEL_WIDTH, max(520, geo.width - 64))
+                        height = min(PANEL_HEIGHT, max(340, geo.height - 96))
+            except Exception:
+                pass
+            self.set_default_size(width, height)
+            self.set_resizable(False)
+            self.set_size_request(width, height)
+            LS.init_for_window(self)
+            LS.set_namespace(self, "nd3u")
+            LS.set_layer(self, LS.Layer.OVERLAY)
+            # No edge anchors: the compositor centers the popup on the output.
+            for edge in (LS.Edge.LEFT, LS.Edge.RIGHT, LS.Edge.TOP, LS.Edge.BOTTOM):
+                LS.set_anchor(self, edge, False)
+            LS.set_keyboard_mode(self, LS.KeyboardMode.EXCLUSIVE)
+            LS.set_exclusive_zone(self, -1)
+            _debug(f"layer shell popup {width}x{height}")
+
+        # -- UI construction -------------------------------------------------
+
+        def _build_ui(self) -> None:
+            self.toasts = Adw.ToastOverlay()
+            self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self.panel.add_css_class("nd3u-panel")
+            self.panel.set_overflow(Gtk.Overflow.HIDDEN)
+            self.panel.set_hexpand(True)
+            self.panel.set_vexpand(True)
+            self.toasts.set_child(self.panel)
+            self.set_content(self.toasts)
+
+            self.search_entry = Gtk.Entry()
+            self.search_entry.set_placeholder_text("Search albums…")
+            self.search_entry.set_hexpand(True)
+            self.search_entry.add_css_class("nd3u-search")
+            self.search_entry.connect("changed", self._on_search_changed)
+            self.search_entry.connect("activate", self._on_search_activate)
+
+            self.share_check = Gtk.CheckButton(label="Share")
+            self.share_check.add_css_class("share-toggle")
+            self.share_check.set_tooltip_text(
+                "Copy or drag a public Navidrome share M3U instead of a private link"
+            )
+
+            self.search_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+            self.search_row.add_css_class("nd3u-search-row")
+            self.search_row.set_hexpand(True)
+            if self.LS is not None:
+                self.search_row.append(self.search_entry)
+            else:
+                # Fallback window mode: allow dragging the undecorated window.
+                window_handle = Gtk.WindowHandle()
+                window_handle.set_child(self.search_entry)
+                window_handle.set_hexpand(True)
+                self.search_row.append(window_handle)
+            self.search_row.append(self.share_check)
+            self.panel.append(self.search_row)
+
+            self.main_stack = Gtk.Stack()
+            self.main_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+            self.main_stack.set_vexpand(True)
+            self.main_stack.set_hexpand(True)
+            self.loading_page = self._build_loading_page()
+            self.main_stack.add_named(self.loading_page, "loading")
+            self.error_page = self._build_error_page()
+            self.main_stack.add_named(self.error_page, "error")
+            self.results_stack = self._build_album_pages()
+            self.main_stack.add_named(self.results_stack, "albums")
+            self.panel.append(self.main_stack)
+
+            key_controller = Gtk.EventControllerKey.new()
+            key_controller.connect("key-pressed", self._on_window_key)
+            self.add_controller(key_controller)
+
+        def _build_loading_page(self) -> Gtk.Widget:
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            outer.set_hexpand(True)
+            outer.set_vexpand(True)
+            outer.set_halign(Gtk.Align.FILL)
+            outer.set_valign(Gtk.Align.FILL)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            box.set_halign(Gtk.Align.CENTER)
+            box.set_valign(Gtk.Align.CENTER)
+            box.set_vexpand(True)
+            spinner = Gtk.Spinner()
+            spinner.set_size_request(20, 20)
+            spinner.set_halign(Gtk.Align.CENTER)
+            spinner.start()
+            box.append(spinner)
+            self._loading_label = Gtk.Label(label="Loading albums…")
+            self._loading_label.set_halign(Gtk.Align.CENTER)
+            self._loading_label.add_css_class("dim-label")
+            box.append(self._loading_label)
+            outer.append(box)
+            return outer
+
+        def _build_error_page(self) -> Gtk.Widget:
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            outer.set_hexpand(True)
+            outer.set_vexpand(True)
+            outer.set_halign(Gtk.Align.FILL)
+            outer.set_valign(Gtk.Align.FILL)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            box.set_halign(Gtk.Align.CENTER)
+            box.set_valign(Gtk.Align.CENTER)
+            box.set_vexpand(True)
+            box.set_size_request(360, -1)
+            title = Gtk.Label(label="Couldn't load albums")
+            title.add_css_class("nd3u-heading")
+            box.append(title)
+            self._error_desc = Gtk.Label()
+            self._error_desc.set_wrap(True)
+            self._error_desc.set_justify(Gtk.Justification.CENTER)
+            self._error_desc.set_max_width_chars(60)
+            self._error_desc.add_css_class("dim-label")
+            box.append(self._error_desc)
+            buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            buttons.set_halign(Gtk.Align.CENTER)
+            retry = Gtk.Button(label="Try again")
+            retry.add_css_class("suggested-action")
+            retry.connect("clicked", lambda *_: self._load_albums())
+            buttons.append(retry)
+            settings = Gtk.Button(label="Server settings")
+            settings.connect("clicked", lambda *_: self.app.open_settings_from_picker(self))
+            buttons.append(settings)
+            box.append(buttons)
+            outer.append(box)
+            return outer
+
+        def _build_album_pages(self) -> Gtk.Stack:
+            results = Gtk.Stack()
+            results.set_transition_type(Gtk.StackTransitionType.NONE)
+            results.set_vexpand(True)
+            results.set_hexpand(True)
+
+            self.flow = Gtk.FlowBox()
+            self.flow.add_css_class("album-flow")
+            self.flow.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            self.flow.set_activate_on_single_click(True)
+            self.flow.set_homogeneous(True)
+            self.flow.set_column_spacing(12)
+            self.flow.set_row_spacing(10)
+            self.flow.set_min_children_per_line(1)
+            self.flow.set_max_children_per_line(12)
+            self.flow.set_valign(Gtk.Align.START)
+            self.flow.set_halign(Gtk.Align.FILL)
+            self.flow.set_margin_top(8)
+            self.flow.set_margin_bottom(8)
+            self.flow.set_margin_start(10)
+            self.flow.set_margin_end(10)
+            self.flow.set_filter_func(self._flow_filter)
+            self.flow.connect("selected-children-changed", self._on_selection_changed)
+            self.flow.connect("child-activated", self._on_child_activated)
+
+            self.grid_scroller = Gtk.ScrolledWindow()
+            self.grid_scroller.add_css_class("nd3u-grid")
+            self.grid_scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            self.grid_scroller.set_vexpand(True)
+            self.grid_scroller.set_hexpand(True)
+            self.grid_scroller.set_child(self.flow)
+            results.add_named(self.grid_scroller, "grid")
+
+            empty = Gtk.Label(label="No matches")
+            empty.add_css_class("nd3u-empty")
+            empty.set_hexpand(True)
+            empty.set_vexpand(True)
+            empty.set_halign(Gtk.Align.CENTER)
+            empty.set_valign(Gtk.Align.CENTER)
+            results.add_named(empty, "empty")
+
+            none = Gtk.Label(label="No albums")
+            none.add_css_class("nd3u-empty")
+            none.set_hexpand(True)
+            none.set_vexpand(True)
+            none.set_halign(Gtk.Align.CENTER)
+            none.set_valign(Gtk.Align.CENTER)
+            results.add_named(none, "none")
+            return results
+
+        # -- app lifecycle ---------------------------------------------------
+
+        def show_popup(self) -> None:
+            self.present()
+            if self.mode == "albums":
+                GLib.idle_add(self._focus_search_idle)
+
+        def _on_close_request(self, *_args: Any) -> bool:
+            self._destroyed = True
+            self.generation += 1
+            self.cover_waiters.clear()
+            if self._prefetch_timeout_id:
+                try:
+                    GLib.source_remove(self._prefetch_timeout_id)
+                except Exception:
+                    pass
+                self._prefetch_timeout_id = 0
+            return False
+
+        def _show_mode(self, mode: str) -> None:
+            self.mode = mode
+            self.main_stack.set_visible_child_name(mode)
+            self.search_row.set_visible(mode == "albums")
+
+        def _focus_search_idle(self) -> bool:
+            if not self._destroyed and self.mode == "albums":
+                self.search_entry.grab_focus()
+            return GLib.SOURCE_REMOVE
+
+        def show_toast(self, message: str) -> None:
+            if self._destroyed:
+                return
+            toast = Adw.Toast.new(message)
+            toast.set_timeout(4)
+            self.toasts.add_toast(toast)
+
+        # -- album loading ---------------------------------------------------
+
+        def _set_error(self, message: str) -> None:
+            self._error_desc.set_text(message)
+            self._show_mode("error")
+
+        def _load_albums(self, clear_search: bool = False) -> None:
+            if self._destroyed:
+                return
+            self.generation += 1
+            gen = self.generation
+            self.track_cache.clear()
+            self.track_loading.clear()
+            self.track_failed.clear()
+            self.search_tokens = []
+            if clear_search:
+                self.search_entry.set_text("")
+            self._clear_grid()
+            self._loading_label.set_text("Loading albums…")
+            self._show_mode("loading")
+            api = self.api
+
+            def work() -> tuple[list[dict[str, Any]] | None, Exception | None]:
+                try:
+                    return api.get_albums(), None
+                except Exception as exc:
+                    return None, exc
+
+            def done(fut: Any) -> None:
+                try:
+                    albums, err = fut.result()
+                except Exception as exc:
+                    albums, err = None, exc
+                on_main(self._albums_loaded, gen, albums, err)
+
+            try:
+                self.api_executor.submit(work).add_done_callback(done)
+            except RuntimeError:
+                pass
+
+        def _albums_loaded(
+            self,
+            gen: int,
+            albums: list[dict[str, Any]] | None,
+            err: Exception | None,
+        ) -> None:
+            if self._destroyed or gen != self.generation:
+                return
+            self.app.persist_session(self.session)
+            if err is not None or albums is None:
+                self._set_error(str(err) if err is not None else "Could not load albums.")
+                return
+            self._clear_grid()
+            cards: list[AlbumCard] = []
+            for album in albums:
+                if not isinstance(album.get("id"), str) or not album["id"]:
+                    continue
+                card = AlbumCard(self, album)
+                cards.append(card)
+                self.flow.append(card)
+            self.cards = cards
+            self._show_mode("albums")
+            self._apply_filter()
+            # Warm the track lists of the first rows so the first drag/copy is
+            # usually instant instead of waiting for a synchronous API call.
+            self._prefetch_tracks_batch(18)
+            GLib.idle_add(self._focus_search_idle)
+
+        def _clear_grid(self) -> None:
+            child = self.flow.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self.flow.remove(child)
+                child = nxt
+            self.cards = []
+
+        # -- search / selection ---------------------------------------------
+
+        def _matches(self, haystack: str) -> bool:
+            return all(token in haystack for token in self.search_tokens)
+
+        def _flow_filter(self, child: Any) -> bool:
+            card = child.get_child()
+            if not isinstance(card, AlbumCard):
+                return True
+            return self._matches(card.haystack)
+
+        def _on_search_changed(self, _entry: Any) -> None:
+            self._apply_filter()
+
+        def _apply_filter(self) -> None:
+            self.search_tokens = [
+                token for token in self.search_entry.get_text().strip().casefold().split() if token
+            ]
+            self.flow.invalidate_filter()
+            for child in self.flow.get_selected_children():
+                card = child.get_child()
+                if isinstance(card, AlbumCard) and not self._matches(card.haystack):
+                    self.flow.unselect_child(child)
+            count = sum(1 for card in self.cards if self._matches(card.haystack))
+            if not self.cards:
+                self.results_stack.set_visible_child_name("none")
+            elif count == 0:
+                self.results_stack.set_visible_child_name("empty")
+            else:
+                self.results_stack.set_visible_child_name("grid")
+            if self._prefetch_timeout_id:
+                try:
+                    GLib.source_remove(self._prefetch_timeout_id)
+                except Exception:
+                    pass
+                self._prefetch_timeout_id = 0
+            if self.mode == "albums" and self.cards:
+                self._prefetch_timeout_id = GLib.timeout_add(180, self._prefetch_timeout)
+
+        def _prefetch_timeout(self) -> bool:
+            self._prefetch_timeout_id = 0
+            if not self._destroyed and self.mode == "albums":
+                self._prefetch_tracks_batch(6)
+            return GLib.SOURCE_REMOVE
+
+        def _prefetch_tracks_batch(self, limit: int) -> None:
+            if self._destroyed or self.mode != "albums":
+                return
+            started = 0
+            for card in self.cards:
+                if started >= limit:
+                    break
+                if not self._matches(card.haystack):
+                    continue
+                aid = card.album.get("id")
+                if not isinstance(aid, str) or aid in self.track_cache or aid in self.track_loading:
+                    continue
+                self.prefetch_tracks(card.album)
+                started += 1
+
+        def _on_selection_changed(self, flow: Any) -> None:
+            selected = flow.get_selected_children()
+            selected_card: AlbumCard | None = None
+            if selected:
+                child = selected[0].get_child()
+                if isinstance(child, AlbumCard):
+                    selected_card = child
+            for card in self.cards:
+                card.set_selected(card is selected_card)
+            if selected_card is not None:
+                _debug("selected:", album_name(selected_card.album))
+                self.prefetch_tracks(selected_card.album)
+
+        def _focus_grid(self) -> bool:
+            if self.mode != "albums" or not self.cards:
+                return False
+            if not self.flow.get_selected_children():
+                for card in self.cards:
+                    if self._matches(card.haystack):
+                        parent = card.get_parent()
+                        if parent is not None:
+                            self.flow.select_child(parent)
+                        break
+            self.flow.grab_focus()
+            return True
+
+        def _type_into_search(self, keyval: int) -> bool:
+            text = self.search_entry.get_text()
+            if keyval == Gdk.KEY_BackSpace:
+                if text:
+                    self.search_entry.set_text(text[:-1])
+                    self.search_entry.set_position(-1)
+                return True
+            char = Gdk.keyval_to_unicode(keyval)
+            if char and 32 <= char < 0x110000 and char != 0x7F:
+                self.search_entry.set_text(text + chr(char))
+                self.search_entry.set_position(-1)
+                return True
+            return False
+
+        def _on_window_key(self, _controller: Any, keyval: int, _keycode: int, state: int) -> bool:
+            ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+            alt = bool(state & Gdk.ModifierType.ALT_MASK)
+            super_key = bool(state & Gdk.ModifierType.SUPER_MASK)
+            if keyval == Gdk.KEY_Escape and not alt:
+                self.close()
+                return True
+            if ctrl and not alt and keyval in (Gdk.KEY_q, Gdk.KEY_Q):
+                self.close()
+                return True
+            if ctrl and not alt and keyval in (Gdk.KEY_f, Gdk.KEY_F):
+                if self.mode == "albums":
+                    self.search_entry.grab_focus()
+                    self.search_entry.select_region(0, -1)
+                    return True
+            if ctrl and not alt and keyval == Gdk.KEY_comma:
+                if self.mode in ("albums", "error"):
+                    self.app.open_settings_from_picker(self)
+                    return True
+            if keyval == Gdk.KEY_F5 and not ctrl and not alt:
+                if self.mode in ("albums", "error"):
+                    self._load_albums()
+                    return True
+            if self.mode == "albums" and not ctrl and not alt and not super_key:
+                search_focused = self._search_has_focus()
+                if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                    if search_focused:
+                        self._copy_first_match()
+                    else:
+                        self._copy_selected_or_first()
+                    return True
+                if keyval == Gdk.KEY_Down and search_focused:
+                    return self._focus_grid()
+                if not search_focused:
+                    return self._type_into_search(keyval)
+            return False
+
+        def _search_has_focus(self) -> bool:
+            try:
+                widget = self.get_focus()
+            except Exception:
+                widget = None
+            while widget is not None:
+                if widget is self.search_entry:
+                    return True
+                widget = widget.get_parent()
+            return False
+
+        def _on_search_activate(self, _entry: Any) -> None:
+            if self.mode == "albums" and not self._destroyed:
+                self._copy_first_match()
+
+        # -- cover art -------------------------------------------------------
+
+        def request_cover(self, album: dict[str, Any], callback: Callable[[Any], None]) -> None:
+            if self._destroyed:
+                return
+            key = cover_cache_key(album, DEFAULT_COVER_SIZE)
+            if key in self.cover_cache:
+                texture = self.cover_cache[key]
+                if texture is not None:
+                    callback(texture)
+                return
+            if key in self.covers_loading:
+                self.cover_waiters.setdefault(key, []).append(callback)
+                return
+            self.covers_loading.add(key)
+            self.cover_waiters[key] = [callback]
+            gen = self.generation
+            api = self.api
+            album_copy = dict(album)
+            decode_size = COVER_SIZE * 2
+
+            def work() -> tuple[str, Any]:
+                path = self.covers_dir / f"{key}.img"
+                data = None
+                try:
+                    if path.is_file():
+                        data = path.read_bytes()
+                except OSError:
+                    data = None
+                if not data:
+                    data = api.cover_bytes(album_copy, DEFAULT_COVER_SIZE)
+                    try:
+                        atomic_write_bytes(path, data, mode=0o600)
+                    except OSError:
+                        pass
+                # Decode large covers down to 2x the tile size in the worker.
+                # Some servers return 1024px WebP originals; decoding those at
+                # full size is both slow and memory-hungry.
+                try:
+                    stream = Gio.MemoryInputStream.new_from_bytes(GLib.Bytes.new(data))
+                    pixbuf = GdkPixbuf.Pixbuf.new_from_stream_at_scale(
+                        stream, decode_size, decode_size, True, None
+                    )
+                    return "pixbuf", pixbuf
+                except Exception:
+                    return "bytes", data
+
+            def done(fut: Any) -> None:
+                try:
+                    payload, err = fut.result(), None
+                except Exception as exc:
+                    payload, err = None, exc
+                on_main(self._cover_ready, key, gen, payload, err)
+
+            try:
+                self.cover_executor.submit(work).add_done_callback(done)
+            except RuntimeError:
+                pass
+
+        def _cover_ready(
+            self, key: str, gen: int, payload: tuple[str, Any] | None, err: Exception | None
+        ) -> None:
+            waiters = self.cover_waiters.pop(key, [])
+            self.covers_loading.discard(key)
+            if self._destroyed or gen != self.generation:
+                return
+            if err is not None:
+                _debug("cover download failed:", err)
+            texture = None
+            if isinstance(payload, tuple) and len(payload) == 2:
+                kind, data = payload
+                if kind == "pixbuf":
+                    try:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", DeprecationWarning)
+                            texture = Gdk.Texture.new_for_pixbuf(data)
+                    except Exception as exc:
+                        _debug("cover conversion failed:", exc)
+                elif data:
+                    try:
+                        texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
+                    except Exception as exc:
+                        _debug("cover decode failed:", exc)
+            if texture is not None:
+                self.cover_cache[key] = texture
+            for callback in waiters:
+                try:
+                    callback(texture)
+                except Exception:
+                    traceback.print_exc()
+
+        # -- tracks / sharing / activation ----------------------------------
+
+        def prefetch_tracks(self, album: dict[str, Any]) -> None:
+            if self._destroyed:
+                return
+            album_id = album.get("id")
+            if not isinstance(album_id, str) or not album_id:
+                return
+            if album_id in self.track_cache or album_id in self.track_loading:
+                return
+            if time.monotonic() - self.track_failed.get(album_id, 0.0) < 10.0:
+                return
+            self.track_loading.add(album_id)
+            gen = self.generation
+            api = self.api
+
+            def work() -> tuple[list[dict[str, Any]] | None, Exception | None]:
+                try:
+                    return api.get_album_tracks(album_id), None
+                except Exception as exc:
+                    return None, exc
+
+            def done(fut: Any) -> None:
+                try:
+                    tracks, err = fut.result()
+                except Exception as exc:
+                    tracks, err = None, exc
+                on_main(self._tracks_prefetched, gen, album_id, tracks, err)
+
+            try:
+                self.api_executor.submit(work).add_done_callback(done)
+            except RuntimeError:
+                pass
+
+        def _tracks_prefetched(
+            self,
+            gen: int,
+            album_id: str,
+            tracks: list[dict[str, Any]] | None,
+            err: Exception | None,
+        ) -> None:
+            if self._destroyed or gen != self.generation:
+                return
+            self.track_loading.discard(album_id)
+            if err is None and tracks is not None:
+                self.track_cache[album_id] = tracks
+                self.track_failed.pop(album_id, None)
+                self.app.persist_session(self.session)
+            else:
+                self.track_failed[album_id] = time.monotonic()
+                _debug("track prefetch failed:", err)
+
+        def get_album_tracks_cached(self, album: dict[str, Any]) -> list[dict[str, Any]]:
+            album_id = album.get("id")
+            if not isinstance(album_id, str) or not album_id:
+                raise Nd3uError("Album has no id.")
+            cached = self.track_cache.get(album_id)
+            if cached is not None:
+                return cached
+            tracks = self.api.get_album_tracks(album_id)
+            self.track_cache[album_id] = tracks
+            self.track_failed.pop(album_id, None)
+            return tracks
+
+        # -- sharing ---------------------------------------------------------
+
+        def _cleanup_expired_shares_async(self) -> None:
+            if self._cleanup_started:
+                return
+            self._cleanup_started = True
+            now = time.time()
+            with self.share_lock:
+                expired: list[dict[str, Any]] = []
+                malformed: list[dict[str, Any]] = []
+                for entry in self.tracked_shares:
+                    sid = entry.get("id")
+                    if not isinstance(sid, str) or not sid:
+                        malformed.append(entry)
+                        continue
+                    try:
+                        expires = float(entry.get("expires_at") or 0)
+                    except (TypeError, ValueError):
+                        expires = 0.0
+                    if expires <= now:
+                        expired.append(dict(entry))
+                if malformed:
+                    bad_ids = {id(e) for e in malformed}
+                    self.tracked_shares = [e for e in self.tracked_shares if id(e) not in bad_ids]
+                    try:
+                        save_tracked_shares(self.tracked_shares, self.shares_path)
+                    except Exception:
+                        pass
+            if not expired:
+                return
+            api = self.api
+
+            def work() -> set[str]:
+                removed: set[str] = set()
+                for entry in expired:
+                    sid = entry["id"]
+                    try:
+                        api.delete_share(sid)
+                        removed.add(sid)
+                    except ApiError as exc:
+                        if exc.code == 70 or exc.status == 404:
+                            removed.add(sid)
+                        else:
+                            _debug("share cleanup failed:", sid, exc)
+                    except Exception as exc:
+                        _debug("share cleanup failed:", sid, exc)
+                return removed
+
+            def done(fut: Any) -> None:
+                try:
+                    removed = fut.result()
+                except Exception as exc:
+                    _debug("share cleanup error:", exc)
+                    return
+                on_main(self._shares_cleaned, removed)
+
+            try:
+                self.api_executor.submit(work).add_done_callback(done)
+            except RuntimeError:
+                pass
+
+        def _shares_cleaned(self, removed: set[str]) -> None:
+            if not removed:
+                return
+            with self.share_lock:
+                self.tracked_shares = [s for s in self.tracked_shares if s.get("id") not in removed]
+                for album_id in [
+                    aid for aid, rec in self.share_cache.items() if rec.get("id") in removed
+                ]:
+                    self.share_cache.pop(album_id, None)
+                try:
+                    save_tracked_shares(self.tracked_shares, self.shares_path)
+                except Exception as exc:
+                    _debug("could not save share cleanup:", exc)
+
+        def _prepare_share_sync(self, album: dict[str, Any]) -> tuple[str, str]:
+            """Create (or reuse) a public share for the album and fetch its M3U."""
+            album_id = album.get("id")
+            if not isinstance(album_id, str) or not album_id:
+                raise Nd3uError("Album has no id.")
+            with self.share_lock:
+                now = time.time()
+                cached = self.share_cache.get(album_id)
+                if cached and float(cached.get("expires_at") or 0) > now + 60:
+                    url = cached.get("url")
+                    m3u = cached.get("m3u") or ""
+                    if isinstance(url, str) and url:
+                        if m3u:
+                            return url, m3u
+                        m3u = self.api.fetch_share_m3u(url)
+                        cached["m3u"] = m3u
+                        return url, m3u
+                expires_param, expires_epoch = share_expiry(self.share_ttl_hours)
+                description = (
+                    clean_line(f"{album_artist(album)} - {album_name(album)}")[:200]
+                    or "Navidrome album"
+                )
+                share = self.api.create_share(
+                    album_id,
+                    description=description,
+                    expires=expires_param,
+                    downloadable=False,
+                )
+                share_id = share.get("id")
+                if not isinstance(share_id, str) or not share_id:
+                    raise ApiError("Server did not return a share id.")
+                raw_url = share.get("url")
+                share_url = (
+                    raw_url
+                    if isinstance(raw_url, str) and raw_url
+                    else f"{self.api.server}/public/{share_id}"
+                )
+                entry = {
+                    "id": share_id,
+                    "album_id": album_id,
+                    "url": share_url,
+                    "description": description,
+                    "created_at": now,
+                    "expires_at": expires_epoch,
+                }
+                self.tracked_shares = [
+                    s for s in self.tracked_shares if s.get("id") != share_id
+                ] + [entry]
+                try:
+                    save_tracked_shares(self.tracked_shares, self.shares_path)
+                except Exception as exc:
+                    _debug("could not track share:", exc)
+                record: dict[str, Any] = {
+                    "id": share_id,
+                    "url": share_url,
+                    "expires_at": expires_epoch,
+                    "m3u": "",
+                }
+                self.share_cache[album_id] = record
+                m3u_text = self.api.fetch_share_m3u(share_url)
+                record["m3u"] = m3u_text
+                _debug("created share:", share_id, "expires:", expires_epoch)
+                return share_url, m3u_text
+
+        def prepare_m3u_sync(self, album: dict[str, Any], use_share: bool) -> str:
+            if use_share:
+                return self._prepare_share_sync(album)[1]
+            tracks = self.get_album_tracks_cached(album)
+            return build_m3u(album, tracks, self.api)
+
+        # -- copy on click / Enter ------------------------------------------
+
+        def _on_child_activated(self, _flow: Any, child: Any) -> None:
+            card = child.get_child()
+            if isinstance(card, AlbumCard):
+                self._activate_album(card.album)
+
+        def _copy_first_match(self) -> None:
+            if self._activation_busy:
+                return
+            for card in self.cards:
+                if not self._matches(card.haystack):
+                    continue
+                if not self.flow.get_selected_children():
+                    parent = card.get_parent()
+                    if parent is not None:
+                        self.flow.select_child(parent)
+                self._activate_album(card.album)
+                return
+
+        def _copy_selected_or_first(self) -> None:
+            if self._activation_busy:
+                return
+            selected = self.flow.get_selected_children()
+            if selected:
+                child = selected[0].get_child()
+                if isinstance(child, AlbumCard) and self._matches(child.haystack):
+                    self._activate_album(child.album)
+                    return
+            self._copy_first_match()
+
+        def _activate_album(self, album: dict[str, Any]) -> None:
+            if self._activation_busy or self._destroyed:
+                return
+            self._activation_busy = True
+            use_share = self.share_check.get_active()
+            album_copy = dict(album)
+
+            def work() -> tuple[str | None, bool, Exception | None]:
+                try:
+                    return self.prepare_m3u_sync(album_copy, use_share), use_share, None
+                except Exception as exc:
+                    return None, use_share, exc
+
+            def done(fut: Any) -> None:
+                try:
+                    text, shared, err = fut.result()
+                except Exception as exc:
+                    text, shared, err = None, use_share, exc
+                on_main(self._activation_done, text, shared, err)
+
+            try:
+                self.api_executor.submit(work).add_done_callback(done)
+            except RuntimeError:
+                self._activation_busy = False
+
+        def _activation_done(
+            self, text: str | None, shared: bool, err: Exception | None
+        ) -> None:
+            self._activation_busy = False
+            if self._destroyed:
+                return
+            self.app.persist_session(self.session)
+            if err is not None or text is None:
+                self.show_toast(f"Couldn't copy M3U: {err if err is not None else 'unknown error'}")
+                return
+            ok, detail = _copy_to_clipboard(text)
+            if not ok:
+                self.show_toast(f"Couldn't copy M3U: {detail}")
+                return
+            _debug("copied M3U to clipboard:", "share" if shared else "private")
+            self.close()
+
+    class Nd3uApplication(Adw.Application):
+        def __init__(self, cli_args: argparse.Namespace):
+            super().__init__(application_id="su.bald.nd3u", flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+            self.cli_args = cli_args
+            self.picker: PickerWindow | None = None
+            self.setup_window: SetupWindow | None = None
+            self.api_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=6, thread_name_prefix="nd3u-api"
+            )
+            self.cover_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=12, thread_name_prefix="nd3u-cover"
+            )
+
+        # -- startup ---------------------------------------------------------
+
+        def do_activate(self) -> None:
+            if self.setup_window is not None:
+                self.setup_window.present()
+                return
+            if self.picker is not None:
+                self.picker.show_popup()
+                return
+            self._start()
+
+        def _start(self) -> None:
+            try:
+                config = load_config()
+                config_error = None
+            except ConfigError as exc:
+                config = {}
+                config_error = str(exc)
+            creds, _ = resolve_env_credentials(config)
+
+            if self.cli_args.configure:
+                self._open_setup(
+                    editing=True,
+                    server=creds["server"],
+                    username=creds["username"],
+                    password="",
+                    fallback_password=str(config.get("password") or ""),
+                    error=config_error,
+                )
+                return
+
+            if credentials_complete(creds):
+                try:
+                    server = normalize_server(creds["server"])
+                except ValueError as exc:
+                    self._open_setup(
+                        editing=False,
+                        server=creds["server"],
+                        username=creds["username"],
+                        password="",
+                        fallback_password="",
+                        error=str(exc),
+                    )
+                    return
+                tokens = (
+                    tokens_for_credentials(config, server, creds["username"], creds["password"])
+                    if config_error is None
+                    else None
+                )
+                if tokens is not None:
+                    api = ApiClient(
+                        server,
+                        creds["username"],
+                        creds["password"],
+                        token=tokens.get("token"),
+                        subsonic_salt=tokens.get("subsonic_salt"),
+                        subsonic_token=tokens.get("subsonic_token"),
+                    )
+                    self._open_picker(Session(api, config, persist=True))
+                    return
+                # Complete credentials from env (first launch via env, or env
+                # overrides): use them at runtime, persisting only if this is a
+                # fresh first-launch configuration.
+                persist = not stored_credentials_complete(config) and config_error is None
+                api = ApiClient(server, creds["username"], creds["password"])
+                self._open_picker(Session(api, config, persist=persist))
+                return
+
+            self._open_setup(
+                editing=False,
+                server=creds["server"],
+                username=creds["username"],
+                password="",
+                fallback_password="",
+                error=config_error,
+            )
+
+        def _open_setup(
+            self,
+            *,
+            editing: bool,
+            server: str,
+            username: str,
+            password: str,
+            fallback_password: str,
+            error: str | None,
+        ) -> None:
+            if self.setup_window is not None:
+                old = self.setup_window
+                self.setup_window = None
+                old.finish_success()
+                old.destroy()
+            self.setup_window = SetupWindow(
+                self,
+                editing=editing,
+                server=server,
+                username=username,
+                password=password,
+                fallback_password=fallback_password,
+                error=error,
+            )
+            self.setup_window.present()
+
+        def _open_picker(self, session: Session) -> None:
+            if self.picker is not None:
+                old = self.picker
+                self.picker = None
+                old._destroyed = True
+                old.destroy()
+            self.picker = PickerWindow(self, self.cli_args, session)
+            self.picker.show_popup()
+
+        # -- setup window lifecycle -----------------------------------------
+
+        def on_setup_success(self, api: ApiClient, window: SetupWindow) -> None:
+            new_config = config_from_session(api)
+            try:
+                save_config(new_config, default_config_path())
+            except Exception as exc:
+                window._set_busy(False)
+                window._set_error(f"Could not save config: {exc}")
+                return
+            window.finish_success()
+            if self.setup_window is window:
+                self.setup_window = None
+            self._open_picker(Session(api, new_config, persist=True))
+            window.destroy()
+
+        def on_setup_closed(self, window: SetupWindow) -> None:
+            if self.setup_window is window:
+                self.setup_window = None
+            if self.picker is not None:
+                GLib.idle_add(self._present_picker_idle)
+                return
+            if self.cli_args.configure:
+                try:
+                    config = load_config()
+                except ConfigError:
+                    config = {}
+                if stored_credentials_complete(config):
+                    # Open the picker synchronously, while this setup window is
+                    # still alive, so GtkApplication does not quit in between.
+                    self.cli_args.configure = False
+                    self._start()
+
+        def _present_picker_idle(self) -> bool:
+            if self.picker is not None:
+                self.picker.show_popup()
+            return GLib.SOURCE_REMOVE
+
+        def open_settings_from_picker(self, picker: PickerWindow) -> None:
+            if self.setup_window is not None or picker is not self.picker:
+                return
+            picker.set_visible(False)
+            api = picker.session.api
+            self._open_setup(
+                editing=True,
+                server=api.server,
+                username=api.username,
+                password="",
+                fallback_password=api.password,
+                error=None,
+            )
+
+        # -- token persistence ----------------------------------------------
+
+        def persist_session(self, session: Session) -> None:
+            if not session.persist:
+                return
+            api = session.api
+            try:
+                new_config = config_from_session(api)
+            except Exception:
+                return
+            if not any(session.config.get(key) != value for key, value in new_config.items()):
+                return
+            try:
+                save_config(new_config, default_config_path())
+                session.config = new_config
+            except Exception as exc:
+                _debug("could not persist session:", exc)
+
+        def do_shutdown(self) -> None:
+            try:
+                self.api_executor.shutdown(wait=False, cancel_futures=True)
+                self.cover_executor.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            Adw.Application.do_shutdown(self)
+
+    install_css()
+    app = Nd3uApplication(args)
+    return app.run([sys.argv[0]])
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description="Rofi-like Navidrome album popup: drag a cover into a player as a playable M3U.",
+    )
+    parser.add_argument(
+        "--window",
+        action="store_true",
+        help="force a normal window instead of the Wayland layer-shell popup",
+    )
+    parser.add_argument(
+        "--configure",
+        action="store_true",
+        help="open the regular server settings window on launch",
+    )
+    parser.add_argument(
+        "--config",
+        metavar="PATH",
+        help="config file path (default: $XDG_CONFIG_HOME/nd3u/config.json)",
+    )
+    parser.add_argument(
+        "--list-albums",
+        action="store_true",
+        help="print albums as TSV and exit (no GUI)",
+    )
+    parser.add_argument(
+        "--print-m3u",
+        metavar="ALBUM_ID",
+        help="print the playable M3U for an album and exit (no GUI)",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {APP_VERSION}")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.config:
+        os.environ["ND3U_CONFIG"] = str(Path(args.config).expanduser())
+    if args.list_albums:
+        return _cli_list_albums()
+    if args.print_m3u:
+        return _cli_print_m3u(args.print_m3u)
+    try:
+        return gui_main(args)
+    except ImportError as exc:
+        print("nd3u: GTK4 / PyGObject is not available in this Python environment.", file=sys.stderr)
+        print(f"  {exc}", file=sys.stderr)
+        print("  On NixOS run it with: nix-shell --run ./nd3u", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
