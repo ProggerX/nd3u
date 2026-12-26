@@ -1,5 +1,5 @@
 {
-  description = "Rofi-style Navidrome album picker for Wayland (AI vibecoded slop)";
+  description = "Rofi-style Navidrome album and playlist picker for Wayland (AI vibecoded slop)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

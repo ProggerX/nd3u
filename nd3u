@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""nd3u — a rofi-like Navidrome album popup.
+"""nd3u — a rofi-like Navidrome album and playlist popup.
 
-On Wayland the album picker is a layer-shell popup (centered, undecorated).
+On Wayland the picker is a layer-shell popup (centered, undecorated).
 Logging in / server settings use a regular window. The first launch saves
 credentials to $XDG_CONFIG_HOME/nd3u/config.json with mode 0600.
 
-Drag an album cover into a music player to drop a playable M3U containing
-authenticated Navidrome stream URLs.
+Drag an album or playlist cover into a music player to drop a playable M3U
+containing authenticated Navidrome stream URLs.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from nd3u_core import (
     album_year,
     atomic_write_bytes,
     build_m3u,
+    build_playlist_m3u,
     clean_line,
     config_from_session,
     cover_cache_key,
@@ -49,6 +50,10 @@ from nd3u_core import (
     load_config,
     load_tracked_shares,
     normalize_server,
+    playlist_name,
+    playlist_owner,
+    playlist_search_text,
+    playlist_track_count,
     prune_drop_files,
     resolve_env_credentials,
     save_config,
@@ -59,6 +64,7 @@ from nd3u_core import (
     stored_credentials_complete,
     tokens_for_credentials,
     write_m3u_file,
+    write_playlist_m3u_file,
 )
 
 CARD_WIDTH = 108
@@ -254,6 +260,47 @@ def _cli_print_m3u(album_id: str) -> int:
     return 0
 
 
+def _playlist_tsv_line(playlist: dict[str, Any]) -> str:
+    fields = [
+        str(playlist.get("id") or ""),
+        playlist_owner(playlist),
+        playlist_name(playlist),
+        str(playlist_track_count(playlist))
+        if ("songCount" in playlist or "tracks" in playlist)
+        else "",
+    ]
+    return "\t".join(f.replace("\t", " ").replace("\r", " ").replace("\n", " ") for f in fields)
+
+
+def _cli_list_playlists() -> int:
+    api = _cli_api()
+    if api is None:
+        return 1
+    try:
+        playlists = api.get_playlists()
+    except Nd3uError as exc:
+        print(f"nd3u: {exc}", file=sys.stderr)
+        return 1
+    for playlist in playlists:
+        print(_playlist_tsv_line(playlist))
+    return 0
+
+
+def _cli_print_playlist_m3u(playlist_id: str) -> int:
+    api = _cli_api()
+    if api is None:
+        return 1
+    try:
+        playlist = api.get_playlist(playlist_id)
+        tracks = api.get_playlist_tracks(playlist_id)
+        text = build_playlist_m3u(playlist, tracks, api)
+    except Nd3uError as exc:
+        print(f"nd3u: {exc}", file=sys.stderr)
+        return 1
+    sys.stdout.write(text)
+    return 0
+
+
 def _album_display(album: dict[str, Any]) -> str:
     artist = album_artist(album)
     name = album_name(album)
@@ -262,6 +309,19 @@ def _album_display(album: dict[str, Any]) -> str:
     if year:
         label += f" ({year})"
     return label
+
+
+def _playlist_display(playlist: dict[str, Any]) -> str:
+    name = playlist_name(playlist)
+    owner = playlist_owner(playlist)
+    return f"{name} ({owner})" if owner else name
+
+
+def _playlist_subtitle(playlist: dict[str, Any]) -> str:
+    if "songCount" in playlist or "tracks" in playlist:
+        count = playlist_track_count(playlist)
+        return f"Playlist · {count} track" + ("" if count == 1 else "s")
+    return "Playlist"
 
 
 def _resolve_fzf_album(selection: str, albums: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -284,29 +344,72 @@ def _resolve_fzf_album(selection: str, albums: list[dict[str, Any]]) -> dict[str
     return None
 
 
+def _resolve_fzf_playlist(
+    selection: str, playlists: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    lines = selection.splitlines()
+    line = lines[0] if lines else ""
+    if not line.strip():
+        return None
+    by_id = {
+        playlist.get("id"): playlist
+        for playlist in playlists
+        if isinstance(playlist.get("id"), str)
+    }
+    candidate = line.split("\t", 1)[0].strip()
+    playlist = by_id.get(candidate) or by_id.get(line.strip())
+    if playlist is not None:
+        return playlist
+    for entry in playlists:
+        owner = playlist_owner(entry)
+        name = playlist_name(entry)
+        if line in (
+            _playlist_tsv_line(entry),
+            _playlist_display(entry),
+            name,
+            f"{owner} - {name}" if owner else name,
+        ):
+            return entry
+    return None
+
+
 def _cli_pick(args: argparse.Namespace) -> int:
     api = _cli_api()
     if api is None:
         return 1
-    try:
-        albums = api.get_albums()
-    except Nd3uError as exc:
-        print(f"nd3u: {exc}", file=sys.stderr)
-        return 1
-    if not albums:
-        print("nd3u: no albums found.", file=sys.stderr)
-        return 1
+    playlists_mode = bool(getattr(args, "playlists", False))
+    if playlists_mode:
+        try:
+            playlists = api.get_playlists()
+        except Nd3uError as exc:
+            print(f"nd3u: {exc}", file=sys.stderr)
+            return 1
+        if not playlists:
+            print("nd3u: no playlists found.", file=sys.stderr)
+            return 1
+        lines = [_playlist_tsv_line(playlist) for playlist in playlists]
+        prompt = "Playlist > "
+    else:
+        try:
+            albums = api.get_albums()
+        except Nd3uError as exc:
+            print(f"nd3u: {exc}", file=sys.stderr)
+            return 1
+        if not albums:
+            print("nd3u: no albums found.", file=sys.stderr)
+            return 1
+        lines = [_album_tsv_line(album) for album in albums]
+        prompt = "Album > "
     fzf = shutil.which("fzf")
     if fzf is None:
         print("nd3u: fzf not found in PATH (install fzf to use --cli).", file=sys.stderr)
         return 1
-    lines = [_album_tsv_line(album) for album in albums]
     cmd = [
         fzf,
         "--delimiter=\t",
         "--with-nth=2..",
         "--nth=2..",
-        "--prompt=Album > ",
+        f"--prompt={prompt}",
     ]
     try:
         proc = subprocess.run(
@@ -324,17 +427,30 @@ def _cli_pick(args: argparse.Namespace) -> int:
         return 1
     if proc.returncode != 0:
         return proc.returncode if proc.returncode > 0 else 1
-    album = _resolve_fzf_album(proc.stdout, albums)
-    if album is None:
-        print("nd3u: could not determine selected album.", file=sys.stderr)
-        return 1
-    album_id = album.get("id")
-    try:
-        tracks = api.get_album_tracks(str(album_id))
-        text = build_m3u(album, tracks, api)
-    except Nd3uError as exc:
-        print(f"nd3u: {exc}", file=sys.stderr)
-        return 1
+    if playlists_mode:
+        playlist = _resolve_fzf_playlist(proc.stdout, playlists)
+        if playlist is None:
+            print("nd3u: could not determine selected playlist.", file=sys.stderr)
+            return 1
+        playlist_id = playlist.get("id")
+        try:
+            tracks = api.get_playlist_tracks(str(playlist_id))
+            text = build_playlist_m3u(playlist, tracks, api)
+        except Nd3uError as exc:
+            print(f"nd3u: {exc}", file=sys.stderr)
+            return 1
+    else:
+        album = _resolve_fzf_album(proc.stdout, albums)
+        if album is None:
+            print("nd3u: could not determine selected album.", file=sys.stderr)
+            return 1
+        album_id = album.get("id")
+        try:
+            tracks = api.get_album_tracks(str(album_id))
+            text = build_m3u(album, tracks, api)
+        except Nd3uError as exc:
+            print(f"nd3u: {exc}", file=sys.stderr)
+            return 1
     ok, detail = _deliver_m3u(text, bool(args.stdout))
     if not ok:
         action = "write M3U to stdout" if args.stdout else "copy M3U"
@@ -642,13 +758,14 @@ flowbox.album-flow > flowboxchild:selected {
             h = float(height) if height and height > 0 else float(self._size)
             paint_cover(snapshot, self._texture, w, h, self._radius)
 
-    class AlbumCard(Gtk.Box):
-        """Flat album tile in the grid; also a drag source for its M3U."""
+    class PickerCard(Gtk.Box):
+        """Flat album/playlist tile in the grid; also a drag source for its M3U."""
 
-        def __init__(self, picker: "PickerWindow", album: dict[str, Any]):
+        def __init__(self, picker: "PickerWindow", item: dict[str, Any], kind: str):
             super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=3)
             self.picker = picker
-            self.album = album
+            self.item = item
+            self.kind = kind
             self.cover_texture = None
             self._drag_path: Path | None = None
             self._drag_paintable: Any = None
@@ -658,15 +775,31 @@ flowbox.album-flow > flowboxchild:selected {
             self.set_halign(Gtk.Align.CENTER)
             self.set_valign(Gtk.Align.START)
             self.add_css_class("album-card")
-            self.set_tooltip_text("Drag to a player to open this album as an M3U playlist")
+            self.set_tooltip_text(
+                "Drag to a player to open this playlist as an M3U playlist"
+                if kind == "playlist"
+                else "Drag to a player to open this album as an M3U playlist"
+            )
             try:
                 self.set_cursor(Gdk.Cursor.new_from_name("grab", None))
             except Exception:
                 pass
 
-            artist = album_artist(album)
-            name = album_name(album)
-            self.haystack = album_search_text(album)
+            if kind == "playlist":
+                name = playlist_name(item)
+                subtitle = _playlist_subtitle(item)
+                self.haystack = playlist_search_text(item)
+                placeholder_icon_name = "view-list-symbolic"
+                owner = playlist_owner(item)
+                if owner:
+                    self.set_tooltip_text(
+                        f"Playlist by {owner}\nDrag to a player to open it as an M3U playlist"
+                    )
+            else:
+                name = album_name(item)
+                subtitle = album_artist(item)
+                self.haystack = album_search_text(item)
+                placeholder_icon_name = "folder-music-symbolic"
 
             cover = Gtk.Box()
             cover.add_css_class("cover-frame")
@@ -678,7 +811,7 @@ flowbox.album-flow > flowboxchild:selected {
 
             self._placeholder = Gtk.Box()
             self._placeholder.set_size_request(COVER_SIZE, COVER_SIZE)
-            placeholder_icon = Gtk.Image.new_from_icon_name("folder-music-symbolic")
+            placeholder_icon = Gtk.Image.new_from_icon_name(placeholder_icon_name)
             placeholder_icon.set_pixel_size(28)
             placeholder_icon.add_css_class("cover-placeholder-icon")
             placeholder_icon.set_halign(Gtk.Align.CENTER)
@@ -701,14 +834,14 @@ flowbox.album-flow > flowboxchild:selected {
             title_label.add_css_class("album-title")
             self.append(title_label)
 
-            artist_label = Gtk.Label(label=artist)
-            artist_label.set_xalign(0.0)
-            artist_label.set_halign(Gtk.Align.FILL)
-            artist_label.set_ellipsize(Pango.EllipsizeMode.END)
-            artist_label.set_max_width_chars(14)
-            artist_label.add_css_class("album-artist")
-            artist_label.add_css_class("dim-label")
-            self.append(artist_label)
+            subtitle_label = Gtk.Label(label=subtitle)
+            subtitle_label.set_xalign(0.0)
+            subtitle_label.set_halign(Gtk.Align.FILL)
+            subtitle_label.set_ellipsize(Pango.EllipsizeMode.END)
+            subtitle_label.set_max_width_chars(18)
+            subtitle_label.add_css_class("album-artist")
+            subtitle_label.add_css_class("dim-label")
+            self.append(subtitle_label)
 
             motion = Gtk.EventControllerMotion()
             motion.connect("enter", self._on_enter)
@@ -728,7 +861,7 @@ flowbox.album-flow > flowboxchild:selected {
                 if card is not None:
                     card.set_texture(texture)
 
-            picker.request_cover(album, cover_done)
+            picker.request_cover(item, kind, cover_done)
 
         def set_texture(self, texture: Any) -> None:
             if texture is None:
@@ -744,13 +877,16 @@ flowbox.album-flow > flowboxchild:selected {
                 self.remove_css_class("selected")
 
         def _on_enter(self, _controller: Any, _x: float, _y: float) -> None:
-            self.picker.prefetch_tracks(self.album)
+            self.picker.prefetch_tracks(self.item, self.kind)
 
         def _on_drag_prepare(self, source: Any, x: float, y: float) -> Any:
             try:
                 use_share = self.picker.share_check.get_active()
-                m3u_text = self.picker.prepare_m3u_sync(self.album, use_share)
-                path = write_m3u_file(self.album, m3u_text, self.picker.drops_dir)
+                m3u_text = self.picker.prepare_m3u_sync(self.item, use_share, self.kind)
+                if self.kind == "playlist":
+                    path = write_playlist_m3u_file(self.item, m3u_text, self.picker.drops_dir)
+                else:
+                    path = write_m3u_file(self.item, m3u_text, self.picker.drops_dir)
                 provider = make_content_provider(path, m3u_text)
                 self.picker.app.persist_session(self.picker.session)
             except Exception as exc:
@@ -758,7 +894,7 @@ flowbox.album-flow > flowboxchild:selected {
                 return None if PREPARE_RETURNS_PROVIDER else False
             self._drag_path = path
             self._drag_xy = (float(x), float(y))
-            _debug("drag prepared:", "share" if use_share else "private", path)
+            _debug("drag prepared:", self.kind, "share" if use_share else "private", path)
             if PREPARE_RETURNS_PROVIDER:
                 return provider
             source.set_content(provider)
@@ -1020,7 +1156,7 @@ flowbox.album-flow > flowboxchild:selected {
             return False
 
     class PickerWindow(Adw.ApplicationWindow):
-        """Rofi-like album picker: layer-shell popup on Wayland."""
+        """Rofi-like album/playlist picker: layer-shell popup on Wayland."""
 
         def __init__(self, app: "Nd3uApplication", cli_args: argparse.Namespace, session: Session):
             super().__init__(application=app)
@@ -1041,11 +1177,16 @@ flowbox.album-flow > flowboxchild:selected {
 
             self.generation = 0
             self.mode = "loading"
-            self.cards: list[AlbumCard] = []
+            self.cards: list[PickerCard] = []
+            self._playlists_done = False
+            self._albums_done = False
+            self._revealed_items = False
+            self._album_entries: list[dict[str, Any]] = []
+            self._album_error: Exception | None = None
             self.search_tokens: list[str] = []
-            self.track_cache: dict[str, list[dict[str, Any]]] = {}
-            self.track_loading: set[str] = set()
-            self.track_failed: dict[str, float] = {}
+            self.track_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            self.track_loading: set[tuple[str, str]] = set()
+            self.track_failed: dict[tuple[str, str], float] = {}
             self.cover_cache: dict[str, Any] = {}
             self.covers_loading: set[str] = set()
             self.cover_waiters: dict[str, list[Callable[[Any], None]]] = {}
@@ -1056,7 +1197,7 @@ flowbox.album-flow > flowboxchild:selected {
             self.share_ttl_hours = share_ttl_hours()
             self.shares_path = shares_state_path(self.cache_dir)
             self.tracked_shares = load_tracked_shares(self.shares_path)
-            self.share_cache: dict[str, dict[str, Any]] = {}
+            self.share_cache: dict[tuple[str, str], dict[str, Any]] = {}
             self._activation_busy = False
             self._prefetch_timeout_id = 0
             self._cleanup_started = False
@@ -1076,7 +1217,7 @@ flowbox.album-flow > flowboxchild:selected {
                     self.LS = None
             self.connect("close-request", self._on_close_request)
             self._cleanup_expired_shares_async()
-            self._load_albums(clear_search=True)
+            self._load_items(clear_search=True)
 
         # -- layer shell -----------------------------------------------------
 
@@ -1143,7 +1284,7 @@ flowbox.album-flow > flowboxchild:selected {
             self.set_content(self.toasts)
 
             self.search_entry = Gtk.Entry()
-            self.search_entry.set_placeholder_text("Search albums…")
+            self.search_entry.set_placeholder_text("Search albums and playlists…")
             self.search_entry.set_hexpand(True)
             self.search_entry.add_css_class("nd3u-search")
             self.search_entry.connect("changed", self._on_search_changed)
@@ -1177,8 +1318,8 @@ flowbox.album-flow > flowboxchild:selected {
             self.main_stack.add_named(self.loading_page, "loading")
             self.error_page = self._build_error_page()
             self.main_stack.add_named(self.error_page, "error")
-            self.results_stack = self._build_album_pages()
-            self.main_stack.add_named(self.results_stack, "albums")
+            self.results_stack = self._build_item_pages()
+            self.main_stack.add_named(self.results_stack, "items")
             self.panel.append(self.main_stack)
 
             key_controller = Gtk.EventControllerKey.new()
@@ -1218,9 +1359,9 @@ flowbox.album-flow > flowboxchild:selected {
             box.set_valign(Gtk.Align.CENTER)
             box.set_vexpand(True)
             box.set_size_request(360, -1)
-            title = Gtk.Label(label="Couldn't load albums")
-            title.add_css_class("nd3u-heading")
-            box.append(title)
+            self._error_title = Gtk.Label(label="Couldn't load albums")
+            self._error_title.add_css_class("nd3u-heading")
+            box.append(self._error_title)
             self._error_desc = Gtk.Label()
             self._error_desc.set_wrap(True)
             self._error_desc.set_justify(Gtk.Justification.CENTER)
@@ -1231,7 +1372,7 @@ flowbox.album-flow > flowboxchild:selected {
             buttons.set_halign(Gtk.Align.CENTER)
             retry = Gtk.Button(label="Try again")
             retry.add_css_class("suggested-action")
-            retry.connect("clicked", lambda *_: self._load_albums())
+            retry.connect("clicked", lambda *_: self._load_items())
             buttons.append(retry)
             settings = Gtk.Button(label="Server settings")
             settings.connect("clicked", lambda *_: self.app.open_settings_from_picker(self))
@@ -1240,7 +1381,7 @@ flowbox.album-flow > flowboxchild:selected {
             outer.append(box)
             return outer
 
-        def _build_album_pages(self) -> Gtk.Stack:
+        def _build_item_pages(self) -> Gtk.Stack:
             results = Gtk.Stack()
             results.set_transition_type(Gtk.StackTransitionType.NONE)
             results.set_vexpand(True)
@@ -1281,20 +1422,20 @@ flowbox.album-flow > flowboxchild:selected {
             empty.set_valign(Gtk.Align.CENTER)
             results.add_named(empty, "empty")
 
-            none = Gtk.Label(label="No albums")
-            none.add_css_class("nd3u-empty")
-            none.set_hexpand(True)
-            none.set_vexpand(True)
-            none.set_halign(Gtk.Align.CENTER)
-            none.set_valign(Gtk.Align.CENTER)
-            results.add_named(none, "none")
+            self._none_label = Gtk.Label(label="No albums or playlists")
+            self._none_label.add_css_class("nd3u-empty")
+            self._none_label.set_hexpand(True)
+            self._none_label.set_vexpand(True)
+            self._none_label.set_halign(Gtk.Align.CENTER)
+            self._none_label.set_valign(Gtk.Align.CENTER)
+            results.add_named(self._none_label, "none")
             return results
 
         # -- app lifecycle ---------------------------------------------------
 
         def show_popup(self) -> None:
             self.present()
-            if self.mode == "albums":
+            if self.mode == "items":
                 GLib.idle_add(self._focus_search_idle)
 
         def _on_close_request(self, *_args: Any) -> bool:
@@ -1312,10 +1453,10 @@ flowbox.album-flow > flowboxchild:selected {
         def _show_mode(self, mode: str) -> None:
             self.mode = mode
             self.main_stack.set_visible_child_name(mode)
-            self.search_row.set_visible(mode == "albums")
+            self.search_row.set_visible(mode in ("items", "error"))
 
         def _focus_search_idle(self) -> bool:
-            if not self._destroyed and self.mode == "albums":
+            if not self._destroyed and self.mode == "items":
                 self.search_entry.grab_focus()
             return GLib.SOURCE_REMOVE
 
@@ -1326,13 +1467,13 @@ flowbox.album-flow > flowboxchild:selected {
             toast.set_timeout(4)
             self.toasts.add_toast(toast)
 
-        # -- album loading ---------------------------------------------------
+        # -- item loading ----------------------------------------------------
 
         def _set_error(self, message: str) -> None:
             self._error_desc.set_text(message)
             self._show_mode("error")
 
-        def _load_albums(self, clear_search: bool = False) -> None:
+        def _load_items(self, clear_search: bool = False) -> None:
             if self._destroyed:
                 return
             self.generation += 1
@@ -1340,31 +1481,99 @@ flowbox.album-flow > flowboxchild:selected {
             self.track_cache.clear()
             self.track_loading.clear()
             self.track_failed.clear()
+            self.cover_waiters.clear()
+            self.covers_loading.clear()
             self.search_tokens = []
             if clear_search:
                 self.search_entry.set_text("")
             self._clear_grid()
-            self._loading_label.set_text("Loading albums…")
+            self._playlists_done = False
+            self._albums_done = False
+            self._revealed_items = False
+            self._album_entries = []
+            self._album_error = None
+            self._loading_label.set_text("Loading albums and playlists…")
+            self._none_label.set_text("No albums or playlists")
+            self._error_title.set_text("Couldn't load albums and playlists")
             self._show_mode("loading")
             api = self.api
 
-            def work() -> tuple[list[dict[str, Any]] | None, Exception | None]:
+            def playlists_work() -> tuple[list[dict[str, Any]] | None, Exception | None]:
+                try:
+                    return api.get_playlists(), None
+                except Exception as exc:
+                    return None, exc
+
+            def albums_work() -> tuple[list[dict[str, Any]] | None, Exception | None]:
                 try:
                     return api.get_albums(), None
                 except Exception as exc:
                     return None, exc
 
-            def done(fut: Any) -> None:
+            def playlists_done(fut: Any) -> None:
                 try:
-                    albums, err = fut.result()
+                    items, err = fut.result()
                 except Exception as exc:
-                    albums, err = None, exc
-                on_main(self._albums_loaded, gen, albums, err)
+                    items, err = None, exc
+                on_main(self._playlists_loaded, gen, items, err)
+
+            def albums_done(fut: Any) -> None:
+                try:
+                    items, err = fut.result()
+                except Exception as exc:
+                    items, err = None, exc
+                on_main(self._albums_loaded, gen, items, err)
 
             try:
-                self.api_executor.submit(work).add_done_callback(done)
+                # Albums are usually the long request; start them alongside the
+                # smaller playlist request and render playlists as soon as they
+                # arrive.
+                self.api_executor.submit(albums_work).add_done_callback(albums_done)
+                self.api_executor.submit(playlists_work).add_done_callback(playlists_done)
             except RuntimeError:
                 pass
+
+        def _append_cards(self, kind: str, items: list[dict[str, Any]]) -> None:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if not isinstance(item.get("id"), str) or not item["id"]:
+                    continue
+                card = PickerCard(self, item, kind)
+                self.cards.append(card)
+                self.flow.append(card)
+
+        def _reveal_items(self) -> None:
+            if self._revealed_items:
+                return
+            self._revealed_items = True
+            self._show_mode("items")
+            self._apply_filter()
+            # Warm the track lists of the first rows so the first drag/copy is
+            # usually instant instead of waiting for a synchronous API call.
+            self._prefetch_tracks_batch(18)
+            GLib.idle_add(self._focus_search_idle)
+
+        def _playlists_loaded(
+            self,
+            gen: int,
+            playlists: list[dict[str, Any]] | None,
+            err: Exception | None,
+        ) -> None:
+            if self._destroyed or gen != self.generation:
+                return
+            self._playlists_done = True
+            self.app.persist_session(self.session)
+            if err is not None:
+                # Older servers or restricted accounts may not expose playlists;
+                # keep the album grid usable in that case.
+                _debug("playlist load failed:", err)
+                playlists = []
+            if playlists:
+                self._append_cards("playlist", playlists)
+                self._reveal_items()
+            if self._albums_done:
+                self._albums_loaded_finish()
 
         def _albums_loaded(
             self,
@@ -1374,25 +1583,39 @@ flowbox.album-flow > flowboxchild:selected {
         ) -> None:
             if self._destroyed or gen != self.generation:
                 return
+            self._albums_done = True
             self.app.persist_session(self.session)
             if err is not None or albums is None:
-                self._set_error(str(err) if err is not None else "Could not load albums.")
+                self._album_error = err if err is not None else Nd3uError("Could not load albums.")
+                self._album_entries = []
+            else:
+                self._album_error = None
+                self._album_entries = albums
+            if self._playlists_done:
+                self._albums_loaded_finish()
+
+        def _albums_loaded_finish(self) -> None:
+            if self._destroyed:
                 return
-            self._clear_grid()
-            cards: list[AlbumCard] = []
-            for album in albums:
-                if not isinstance(album.get("id"), str) or not album["id"]:
-                    continue
-                card = AlbumCard(self, album)
-                cards.append(card)
-                self.flow.append(card)
-            self.cards = cards
-            self._show_mode("albums")
-            self._apply_filter()
-            # Warm the track lists of the first rows so the first drag/copy is
-            # usually instant instead of waiting for a synchronous API call.
-            self._prefetch_tracks_batch(18)
-            GLib.idle_add(self._focus_search_idle)
+            if self._album_entries:
+                self._append_cards("album", self._album_entries)
+                if self._revealed_items:
+                    self._apply_filter()
+                    self._prefetch_tracks_batch(18)
+                else:
+                    self._reveal_items()
+            elif self._album_error is not None and not self._revealed_items:
+                self._set_error(str(self._album_error))
+                return
+            elif not self._revealed_items:
+                # No playlists and no albums.
+                self._reveal_items()
+            if self._album_error is not None:
+                if self.cards:
+                    _debug("album load failed:", self._album_error)
+                    self.show_toast(f"Couldn't load albums: {self._album_error}")
+                else:
+                    self._set_error(str(self._album_error))
 
         def _clear_grid(self) -> None:
             child = self.flow.get_first_child()
@@ -1409,7 +1632,7 @@ flowbox.album-flow > flowboxchild:selected {
 
         def _flow_filter(self, child: Any) -> bool:
             card = child.get_child()
-            if not isinstance(card, AlbumCard):
+            if not isinstance(card, PickerCard):
                 return True
             return self._matches(card.haystack)
 
@@ -1423,7 +1646,7 @@ flowbox.album-flow > flowboxchild:selected {
             self.flow.invalidate_filter()
             for child in self.flow.get_selected_children():
                 card = child.get_child()
-                if isinstance(card, AlbumCard) and not self._matches(card.haystack):
+                if isinstance(card, PickerCard) and not self._matches(card.haystack):
                     self.flow.unselect_child(child)
             count = sum(1 for card in self.cards if self._matches(card.haystack))
             if not self.cards:
@@ -1438,17 +1661,17 @@ flowbox.album-flow > flowboxchild:selected {
                 except Exception:
                     pass
                 self._prefetch_timeout_id = 0
-            if self.mode == "albums" and self.cards:
+            if self.mode == "items" and self.cards:
                 self._prefetch_timeout_id = GLib.timeout_add(180, self._prefetch_timeout)
 
         def _prefetch_timeout(self) -> bool:
             self._prefetch_timeout_id = 0
-            if not self._destroyed and self.mode == "albums":
+            if not self._destroyed and self.mode == "items":
                 self._prefetch_tracks_batch(6)
             return GLib.SOURCE_REMOVE
 
         def _prefetch_tracks_batch(self, limit: int) -> None:
-            if self._destroyed or self.mode != "albums":
+            if self._destroyed or self.mode != "items":
                 return
             started = 0
             for card in self.cards:
@@ -1456,27 +1679,33 @@ flowbox.album-flow > flowboxchild:selected {
                     break
                 if not self._matches(card.haystack):
                     continue
-                aid = card.album.get("id")
-                if not isinstance(aid, str) or aid in self.track_cache or aid in self.track_loading:
+                item_id = card.item.get("id")
+                key = (card.kind, item_id)
+                if not isinstance(item_id, str) or key in self.track_cache or key in self.track_loading:
                     continue
-                self.prefetch_tracks(card.album)
+                self.prefetch_tracks(card.item, card.kind)
                 started += 1
 
         def _on_selection_changed(self, flow: Any) -> None:
             selected = flow.get_selected_children()
-            selected_card: AlbumCard | None = None
+            selected_card: PickerCard | None = None
             if selected:
                 child = selected[0].get_child()
-                if isinstance(child, AlbumCard):
+                if isinstance(child, PickerCard):
                     selected_card = child
             for card in self.cards:
                 card.set_selected(card is selected_card)
             if selected_card is not None:
-                _debug("selected:", album_name(selected_card.album))
-                self.prefetch_tracks(selected_card.album)
+                label = (
+                    playlist_name(selected_card.item)
+                    if selected_card.kind == "playlist"
+                    else album_name(selected_card.item)
+                )
+                _debug("selected:", selected_card.kind, label)
+                self.prefetch_tracks(selected_card.item, selected_card.kind)
 
         def _focus_grid(self) -> bool:
-            if self.mode != "albums" or not self.cards:
+            if self.mode != "items" or not self.cards:
                 return False
             if not self.flow.get_selected_children():
                 for card in self.cards:
@@ -1513,19 +1742,19 @@ flowbox.album-flow > flowboxchild:selected {
                 self.close()
                 return True
             if ctrl and not alt and keyval in (Gdk.KEY_f, Gdk.KEY_F):
-                if self.mode == "albums":
+                if self.mode == "items":
                     self.search_entry.grab_focus()
                     self.search_entry.select_region(0, -1)
                     return True
             if ctrl and not alt and keyval == Gdk.KEY_comma:
-                if self.mode in ("albums", "error"):
+                if self.mode in ("items", "error"):
                     self.app.open_settings_from_picker(self)
                     return True
             if keyval == Gdk.KEY_F5 and not ctrl and not alt:
-                if self.mode in ("albums", "error"):
-                    self._load_albums()
+                if self.mode in ("items", "error"):
+                    self._load_items()
                     return True
-            if self.mode == "albums" and not ctrl and not alt and not super_key:
+            if self.mode == "items" and not ctrl and not alt and not super_key:
                 search_focused = self._search_has_focus()
                 if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
                     if search_focused:
@@ -1551,15 +1780,17 @@ flowbox.album-flow > flowboxchild:selected {
             return False
 
         def _on_search_activate(self, _entry: Any) -> None:
-            if self.mode == "albums" and not self._destroyed:
+            if self.mode == "items" and not self._destroyed:
                 self._copy_first_match()
 
         # -- cover art -------------------------------------------------------
 
-        def request_cover(self, album: dict[str, Any], callback: Callable[[Any], None]) -> None:
+        def request_cover(
+            self, item: dict[str, Any], kind: str, callback: Callable[[Any], None]
+        ) -> None:
             if self._destroyed:
                 return
-            key = cover_cache_key(album, DEFAULT_COVER_SIZE)
+            key = cover_cache_key(item, DEFAULT_COVER_SIZE, kind=kind)
             if key in self.cover_cache:
                 texture = self.cover_cache[key]
                 if texture is not None:
@@ -1572,7 +1803,7 @@ flowbox.album-flow > flowboxchild:selected {
             self.cover_waiters[key] = [callback]
             gen = self.generation
             api = self.api
-            album_copy = dict(album)
+            item_copy = dict(item)
             decode_size = COVER_SIZE * 2
 
             def work() -> tuple[str, Any]:
@@ -1584,7 +1815,7 @@ flowbox.album-flow > flowboxchild:selected {
                 except OSError:
                     data = None
                 if not data:
-                    data = api.cover_bytes(album_copy, DEFAULT_COVER_SIZE)
+                    data = api.cover_bytes(item_copy, DEFAULT_COVER_SIZE, kind=kind)
                     try:
                         atomic_write_bytes(path, data, mode=0o600)
                     except OSError:
@@ -1616,10 +1847,10 @@ flowbox.album-flow > flowboxchild:selected {
         def _cover_ready(
             self, key: str, gen: int, payload: tuple[str, Any] | None, err: Exception | None
         ) -> None:
-            waiters = self.cover_waiters.pop(key, [])
-            self.covers_loading.discard(key)
             if self._destroyed or gen != self.generation:
                 return
+            waiters = self.cover_waiters.pop(key, [])
+            self.covers_loading.discard(key)
             if err is not None:
                 _debug("cover download failed:", err)
             texture = None
@@ -1647,23 +1878,26 @@ flowbox.album-flow > flowboxchild:selected {
 
         # -- tracks / sharing / activation ----------------------------------
 
-        def prefetch_tracks(self, album: dict[str, Any]) -> None:
+        def prefetch_tracks(self, item: dict[str, Any], kind: str) -> None:
             if self._destroyed:
                 return
-            album_id = album.get("id")
-            if not isinstance(album_id, str) or not album_id:
+            item_id = item.get("id")
+            if not isinstance(item_id, str) or not item_id:
                 return
-            if album_id in self.track_cache or album_id in self.track_loading:
+            key = (kind, item_id)
+            if key in self.track_cache or key in self.track_loading:
                 return
-            if time.monotonic() - self.track_failed.get(album_id, 0.0) < 10.0:
+            if time.monotonic() - self.track_failed.get(key, 0.0) < 10.0:
                 return
-            self.track_loading.add(album_id)
+            self.track_loading.add(key)
             gen = self.generation
             api = self.api
 
             def work() -> tuple[list[dict[str, Any]] | None, Exception | None]:
                 try:
-                    return api.get_album_tracks(album_id), None
+                    if kind == "playlist":
+                        return api.get_playlist_tracks(item_id), None
+                    return api.get_album_tracks(item_id), None
                 except Exception as exc:
                     return None, exc
 
@@ -1672,7 +1906,7 @@ flowbox.album-flow > flowboxchild:selected {
                     tracks, err = fut.result()
                 except Exception as exc:
                     tracks, err = None, exc
-                on_main(self._tracks_prefetched, gen, album_id, tracks, err)
+                on_main(self._tracks_prefetched, gen, kind, item_id, tracks, err)
 
             try:
                 self.api_executor.submit(work).add_done_callback(done)
@@ -1682,31 +1916,37 @@ flowbox.album-flow > flowboxchild:selected {
         def _tracks_prefetched(
             self,
             gen: int,
-            album_id: str,
+            kind: str,
+            item_id: str,
             tracks: list[dict[str, Any]] | None,
             err: Exception | None,
         ) -> None:
             if self._destroyed or gen != self.generation:
                 return
-            self.track_loading.discard(album_id)
+            key = (kind, item_id)
+            self.track_loading.discard(key)
             if err is None and tracks is not None:
-                self.track_cache[album_id] = tracks
-                self.track_failed.pop(album_id, None)
+                self.track_cache[key] = tracks
+                self.track_failed.pop(key, None)
                 self.app.persist_session(self.session)
             else:
-                self.track_failed[album_id] = time.monotonic()
+                self.track_failed[key] = time.monotonic()
                 _debug("track prefetch failed:", err)
 
-        def get_album_tracks_cached(self, album: dict[str, Any]) -> list[dict[str, Any]]:
-            album_id = album.get("id")
-            if not isinstance(album_id, str) or not album_id:
-                raise Nd3uError("Album has no id.")
-            cached = self.track_cache.get(album_id)
+        def get_tracks_cached(self, item: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+            item_id = item.get("id")
+            if not isinstance(item_id, str) or not item_id:
+                raise Nd3uError("Playlist has no id." if kind == "playlist" else "Album has no id.")
+            key = (kind, item_id)
+            cached = self.track_cache.get(key)
             if cached is not None:
                 return cached
-            tracks = self.api.get_album_tracks(album_id)
-            self.track_cache[album_id] = tracks
-            self.track_failed.pop(album_id, None)
+            if kind == "playlist":
+                tracks = self.api.get_playlist_tracks(item_id)
+            else:
+                tracks = self.api.get_album_tracks(item_id)
+            self.track_cache[key] = tracks
+            self.track_failed.pop(key, None)
             return tracks
 
         # -- sharing ---------------------------------------------------------
@@ -1775,23 +2015,24 @@ flowbox.album-flow > flowboxchild:selected {
                 return
             with self.share_lock:
                 self.tracked_shares = [s for s in self.tracked_shares if s.get("id") not in removed]
-                for album_id in [
-                    aid for aid, rec in self.share_cache.items() if rec.get("id") in removed
+                for key in [
+                    key for key, rec in self.share_cache.items() if rec.get("id") in removed
                 ]:
-                    self.share_cache.pop(album_id, None)
+                    self.share_cache.pop(key, None)
                 try:
                     save_tracked_shares(self.tracked_shares, self.shares_path)
                 except Exception as exc:
                     _debug("could not save share cleanup:", exc)
 
-        def _prepare_share_sync(self, album: dict[str, Any]) -> tuple[str, str]:
-            """Create (or reuse) a public share for the album and fetch its M3U."""
-            album_id = album.get("id")
-            if not isinstance(album_id, str) or not album_id:
-                raise Nd3uError("Album has no id.")
+        def _prepare_share_sync(self, item: dict[str, Any], kind: str) -> tuple[str, str]:
+            """Create (or reuse) a public share for an album/playlist and fetch its M3U."""
+            item_id = item.get("id")
+            if not isinstance(item_id, str) or not item_id:
+                raise Nd3uError("Playlist has no id." if kind == "playlist" else "Album has no id.")
+            cache_key = (kind, item_id)
             with self.share_lock:
                 now = time.time()
-                cached = self.share_cache.get(album_id)
+                cached = self.share_cache.get(cache_key)
                 if cached and float(cached.get("expires_at") or 0) > now + 60:
                     url = cached.get("url")
                     m3u = cached.get("m3u") or ""
@@ -1802,12 +2043,17 @@ flowbox.album-flow > flowboxchild:selected {
                         cached["m3u"] = m3u
                         return url, m3u
                 expires_param, expires_epoch = share_expiry(self.share_ttl_hours)
-                description = (
-                    clean_line(f"{album_artist(album)} - {album_name(album)}")[:200]
-                    or "Navidrome album"
-                )
+                if kind == "playlist":
+                    description = (
+                        clean_line(playlist_name(item))[:200] or "Navidrome playlist"
+                    )
+                else:
+                    description = (
+                        clean_line(f"{album_artist(item)} - {album_name(item)}")[:200]
+                        or "Navidrome album"
+                    )
                 share = self.api.create_share(
-                    album_id,
+                    item_id,
                     description=description,
                     expires=expires_param,
                     downloadable=False,
@@ -1823,7 +2069,8 @@ flowbox.album-flow > flowboxchild:selected {
                 )
                 entry = {
                     "id": share_id,
-                    "album_id": album_id,
+                    "kind": kind,
+                    "item_id": item_id,
                     "url": share_url,
                     "description": description,
                     "created_at": now,
@@ -1842,24 +2089,26 @@ flowbox.album-flow > flowboxchild:selected {
                     "expires_at": expires_epoch,
                     "m3u": "",
                 }
-                self.share_cache[album_id] = record
+                self.share_cache[cache_key] = record
                 m3u_text = self.api.fetch_share_m3u(share_url)
                 record["m3u"] = m3u_text
-                _debug("created share:", share_id, "expires:", expires_epoch)
+                _debug("created share:", share_id, kind, item_id, "expires:", expires_epoch)
                 return share_url, m3u_text
 
-        def prepare_m3u_sync(self, album: dict[str, Any], use_share: bool) -> str:
+        def prepare_m3u_sync(self, item: dict[str, Any], use_share: bool, kind: str = "album") -> str:
             if use_share:
-                return self._prepare_share_sync(album)[1]
-            tracks = self.get_album_tracks_cached(album)
-            return build_m3u(album, tracks, self.api)
+                return self._prepare_share_sync(item, kind)[1]
+            tracks = self.get_tracks_cached(item, kind)
+            if kind == "playlist":
+                return build_playlist_m3u(item, tracks, self.api)
+            return build_m3u(item, tracks, self.api)
 
         # -- copy on click / Enter ------------------------------------------
 
         def _on_child_activated(self, _flow: Any, child: Any) -> None:
             card = child.get_child()
-            if isinstance(card, AlbumCard):
-                self._activate_album(card.album)
+            if isinstance(card, PickerCard):
+                self._activate_item(card.item, card.kind)
 
         def _copy_first_match(self) -> None:
             if self._activation_busy:
@@ -1871,7 +2120,7 @@ flowbox.album-flow > flowboxchild:selected {
                     parent = card.get_parent()
                     if parent is not None:
                         self.flow.select_child(parent)
-                self._activate_album(card.album)
+                self._activate_item(card.item, card.kind)
                 return
 
         def _copy_selected_or_first(self) -> None:
@@ -1880,21 +2129,21 @@ flowbox.album-flow > flowboxchild:selected {
             selected = self.flow.get_selected_children()
             if selected:
                 child = selected[0].get_child()
-                if isinstance(child, AlbumCard) and self._matches(child.haystack):
-                    self._activate_album(child.album)
+                if isinstance(child, PickerCard) and self._matches(child.haystack):
+                    self._activate_item(child.item, child.kind)
                     return
             self._copy_first_match()
 
-        def _activate_album(self, album: dict[str, Any]) -> None:
+        def _activate_item(self, item: dict[str, Any], kind: str) -> None:
             if self._activation_busy or self._destroyed:
                 return
             self._activation_busy = True
             use_share = self.share_check.get_active()
-            album_copy = dict(album)
+            item_copy = dict(item)
 
             def work() -> tuple[str | None, bool, Exception | None]:
                 try:
-                    return self.prepare_m3u_sync(album_copy, use_share), use_share, None
+                    return self.prepare_m3u_sync(item_copy, use_share, kind), use_share, None
                 except Exception as exc:
                     return None, use_share, exc
 
@@ -2146,7 +2395,10 @@ flowbox.album-flow > flowboxchild:selected {
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog=APP_NAME,
-        description="Rofi-like Navidrome album popup: drag a cover into a player as a playable M3U.",
+        description=(
+            "Rofi-like Navidrome album and playlist popup: drag a cover into a player "
+            "as a playable M3U."
+        ),
     )
     parser.add_argument(
         "--window",
@@ -2156,12 +2408,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--stdout",
         action="store_true",
-        help="print the selected album's M3U to stdout on Enter/click instead of copying it",
+        help="print the selected album/playlist M3U to stdout on Enter/click instead of copying it",
     )
     parser.add_argument(
         "--cli",
         action="store_true",
         help="use an fzf-based terminal picker instead of the GTK GUI",
+    )
+    parser.add_argument(
+        "--playlists",
+        action="store_true",
+        help="with --cli, pick from Navidrome playlists instead of albums",
     )
     parser.add_argument(
         "--configure",
@@ -2179,9 +2436,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="print albums as TSV and exit (no GUI)",
     )
     parser.add_argument(
+        "--list-playlists",
+        action="store_true",
+        help="print Navidrome playlists as TSV and exit (no GUI)",
+    )
+    parser.add_argument(
         "--print-m3u",
         metavar="ALBUM_ID",
         help="print the playable M3U for an album and exit (no GUI)",
+    )
+    parser.add_argument(
+        "--print-playlist-m3u",
+        metavar="PLAYLIST_ID",
+        help="print the playable M3U for a Navidrome playlist and exit (no GUI)",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {APP_VERSION}")
     return parser
@@ -2194,8 +2461,12 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["ND3U_CONFIG"] = str(Path(args.config).expanduser())
     if args.list_albums:
         return _cli_list_albums()
+    if args.list_playlists:
+        return _cli_list_playlists()
     if args.print_m3u:
         return _cli_print_m3u(args.print_m3u)
+    if args.print_playlist_m3u:
+        return _cli_print_playlist_m3u(args.print_playlist_m3u)
     if args.cli:
         return _cli_pick(args)
     try:

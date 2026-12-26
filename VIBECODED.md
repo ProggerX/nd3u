@@ -23,13 +23,13 @@ Specific footguns:
   files are pruned after 14 days, but nothing securely wipes them.
 - **Public share links.** With **Share** checked, clicking or dragging creates a
   public Navidrome share (default TTL: 7 days) and copies or drops its public
-  M3U. Anyone with that link can stream the album until it expires. Expired
-  shares are only deleted from Navidrome when `nd3u` runs again later; until
-  then the expired rows remain in Navidrome's database.
-- **Talks to whatever server you configure.** Album, track, cover, share, and
-  streaming requests go to the configured Navidrome URL. The client accepts
-  both `http://` and `https://`, so don't point it at a server or network you
-  don't trust.
+  M3U. Anyone with that link can stream the shared album or playlist until it
+  expires. Expired shares are only deleted from Navidrome when `nd3u` runs
+  again later; until then the expired rows remain in Navidrome's database.
+- **Talks to whatever server you configure.** Album, playlist, track, cover,
+  share, and streaming requests go to the configured Navidrome URL. The client
+  accepts both `http://` and `https://`, so don't point it at a server or
+  network you don't trust.
 - **Tests are not a proof.** The stdlib unit tests exercise the core against a
   local mock Navidrome server. They do not cover the GTK UI or every Navidrome
   version/configuration, and passing tests means very little.

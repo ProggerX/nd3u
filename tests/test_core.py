@@ -48,8 +48,80 @@ class MockNavidrome:
                 {"id": "sgb", "title": "B", "artist": "Artist 2", "duration": 20},
             ],
         }
+        self.playlists = [
+            {
+                "id": "pl1",
+                "name": "Road Trip",
+                "comment": "Driving songs",
+                "ownerName": "tester",
+                "songCount": 3,
+            },
+            {
+                "id": "pl2",
+                "name": "Chill",
+                "comment": "",
+                "ownerName": "other",
+                "songCount": 0,
+            },
+            {
+                "id": "pl3",
+                "name": "Alpha",
+                "comment": "Start here",
+                "ownerName": "tester",
+                "songCount": 2,
+            },
+        ]
+        self.playlist_tracks = {
+            "pl1": [
+                {
+                    "id": "1",
+                    "mediaFileId": "sg0",
+                    "playlistId": "pl1",
+                    "title": "Song 0",
+                    "artist": "Artist 1",
+                    "duration": 100,
+                },
+                {
+                    "id": "2",
+                    "mediaFileId": "sga",
+                    "playlistId": "pl1",
+                    "title": "A",
+                    "artist": "Artist 2",
+                    "duration": 10,
+                },
+                {
+                    "id": "3",
+                    "mediaFileId": "sg0",
+                    "playlistId": "pl1",
+                    "title": "Song 0",
+                    "artist": "Artist 1",
+                    "duration": 100,
+                },
+            ],
+            "pl2": [],
+            "pl3": [
+                {
+                    "id": "1",
+                    "mediaFileId": "sgb",
+                    "playlistId": "pl3",
+                    "title": "B",
+                    "artist": "Artist 2",
+                    "duration": 20,
+                },
+                {
+                    "id": "2",
+                    "mediaFileId": "sg1",
+                    "playlistId": "pl3",
+                    "title": "Song 1",
+                    "artist": "Artist 1",
+                    "duration": 101,
+                },
+            ],
+        }
         self.album_requests: list[dict[str, list[str]]] = []
         self.song_requests: list[dict[str, list[str]]] = []
+        self.playlist_requests: list[dict[str, list[str]]] = []
+        self.playlist_track_requests: list[dict[str, list[str]]] = []
         self.cover_requests: list[dict[str, list[str]]] = []
         self.cover_missing = False
         self.cover_json_error = False
@@ -171,6 +243,49 @@ class MockNavidrome:
                     page = rows[start:end]
                     self._send_json(200, page, {"X-Total-Count": str(len(rows))})
                     return
+                if parts.path == "/api/playlist":
+                    if not self._authorized():
+                        self._send_json(401, {"error": "Not authenticated"})
+                        return
+                    outer.playlist_requests.append(query)
+                    rows = list(outer.playlists)
+                    if query.get("_sort", [""])[0] == "name":
+                        rows.sort(key=lambda p: p["name"].casefold())
+                    start = int(query.get("_start", ["0"])[0])
+                    end = int(query.get("_end", [str(len(rows))])[0])
+                    page = rows[start:end]
+                    self._send_json(200, page, {"X-Total-Count": str(len(rows))})
+                    return
+                if parts.path.startswith("/api/playlist/"):
+                    if not self._authorized():
+                        self._send_json(401, {"error": "Not authenticated"})
+                        return
+                    rest = parts.path[len("/api/playlist/") :]
+                    if rest.endswith("/tracks"):
+                        ident = rest[: -len("/tracks")]
+                        outer.playlist_track_requests.append(query)
+                        if not any(p["id"] == ident for p in outer.playlists):
+                            self._send_json(404, {"error": "not found"})
+                            return
+                        rows = list(outer.playlist_tracks.get(ident, []))
+                        if query.get("_sort", [""])[0] == "id":
+                            def track_order(track):
+                                value = str(track.get("id", ""))
+                                return (0, int(value)) if value.isdigit() else (1, value)
+
+                            rows.sort(key=track_order)
+                        start = int(query.get("_start", ["0"])[0])
+                        end = int(query.get("_end", [str(len(rows))])[0])
+                        page = rows[start:end]
+                        self._send_json(200, page, {"X-Total-Count": str(len(rows))})
+                        return
+                    ident = rest
+                    match = [p for p in outer.playlists if p["id"] == ident]
+                    if not match:
+                        self._send_json(404, {"error": "not found"})
+                    else:
+                        self._send_json(200, match[0])
+                    return
                 if parts.path == "/rest/getCoverArt":
                     outer.cover_requests.append(query)
                     if outer.cover_missing:
@@ -193,7 +308,8 @@ class MockNavidrome:
                         self._send_subsonic_error(40, "Wrong username or password")
                         return
                     album_id = query.get("id", [""])[0]
-                    if not album_id or not any(a["id"] == album_id for a in outer.albums):
+                    known_ids = {a["id"] for a in outer.albums} | {p["id"] for p in outer.playlists}
+                    if not album_id or album_id not in known_ids:
                         self._send_subsonic_error(70, "Album not found")
                         return
                     outer.share_counter += 1
@@ -420,6 +536,71 @@ class M3uTests(unittest.TestCase):
         self.assertEqual(core.format_duration(146.83), "147")
         self.assertEqual(core.format_duration("bad"), "0")
 
+    def test_playlist_helpers(self):
+        self.assertEqual(core.playlist_name({"name": " Mix "}), "Mix")
+        self.assertEqual(core.playlist_name({}), "Untitled Playlist")
+        self.assertEqual(core.playlist_owner({"ownerName": "alice"}), "alice")
+        self.assertEqual(core.playlist_owner({"owner": "bob"}), "bob")
+        self.assertEqual(core.playlist_owner({}), "")
+        self.assertEqual(core.playlist_track_count({"songCount": 12}), 12)
+        self.assertEqual(core.playlist_track_count({"songCount": "bad", "tracks": [{}, {}]}), 2)
+        self.assertEqual(core.playlist_track_count({}), 0)
+        text = core.playlist_search_text(
+            {"name": "Road Trip", "comment": "Driving songs", "ownerName": "tester"}
+        )
+        self.assertIn("road trip", text)
+        self.assertIn("driving", text)
+        self.assertIn("tester", text)
+        self.assertEqual(core.playlist_m3u_filename({"name": 'A/B:C*D?"E'}), "A_B_C_D_E.m3u")
+        self.assertEqual(core.playlist_m3u_filename({}), "Untitled Playlist.m3u")
+        self.assertNotEqual(
+            core.cover_cache_key({"id": "same"}, kind="album"),
+            core.cover_cache_key({"id": "same"}, kind="playlist"),
+        )
+
+    def test_build_playlist_m3u_and_file(self):
+        api = self._client()
+        playlist = {"id": "pl1", "name": "Road\nTrip", "ownerName": "tester"}
+        tracks = [
+            {"id": "s1", "title": "First", "artist": "Artist X", "duration": 100},
+            {"id": "s2", "title": "Second", "albumArtist": "Album Artist", "duration": "20.4"},
+            {"title": "No id"},
+            {"id": "s1", "title": "First", "artist": "Artist X", "duration": 100},
+        ]
+        text = core.build_playlist_m3u(playlist, tracks, api)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "#EXTM3U")
+        self.assertEqual(lines[1], "#PLAYLIST:Road Trip")
+        self.assertEqual(lines[2], "#EXTINF:100,Artist X - First")
+        self.assertEqual(lines[4], "#EXTINF:20,Album Artist - Second")
+        self.assertEqual(lines[6], "#EXTINF:100,Artist X - First")
+        self.assertEqual(len(lines), 8)
+        self.assertTrue(all("/rest/stream?" in line for line in lines[3::2]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            drops = Path(tmp) / "drops"
+            path = core.write_playlist_m3u_file(playlist, text, drops)
+            self.assertEqual(path.name, "Road Trip.m3u")
+            self.assertEqual(path.read_text(encoding="utf-8"), text)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(drops.stat().st_mode), 0o700)
+
+    def test_normalize_playlist_track(self):
+        native = core.normalize_playlist_track(
+            {"id": "4", "mediaFileId": "mf-1", "title": "Song", "artist": "Artist"}
+        )
+        self.assertEqual(native["id"], "mf-1")
+        self.assertEqual(native["mediaFileId"], "mf-1")
+        self.assertEqual(native["playlistTrackId"], "4")
+        subsonic = core.normalize_playlist_track({"id": "mf-2", "title": "Other"})
+        self.assertEqual(subsonic["id"], "mf-2")
+        self.assertNotIn("playlistTrackId", subsonic)
+        nested = core.normalize_playlist_track(
+            {"id": "5", "mediaFile": {"id": "mf-3", "title": "Nested"}}
+        )
+        self.assertEqual(nested["id"], "mf-3")
+        self.assertEqual(nested["title"], "Nested")
+
 
 class ApiClientTests(unittest.TestCase):
     def test_login_and_paginated_albums(self):
@@ -504,6 +685,60 @@ class ApiClientTests(unittest.TestCase):
             with self.assertRaises(core.ApiError) as ctx:
                 api.get_album("missing")
             self.assertEqual(ctx.exception.status, 404)
+
+    def test_playlists_pagination_tracks_and_duplicates(self):
+        with MockNavidrome() as mock_srv:
+            api = core.ApiClient(
+                mock_srv.url,
+                mock_srv.username,
+                mock_srv.password,
+                token=mock_srv.valid_token,
+                subsonic_salt="abc123",
+                subsonic_token="def",
+            )
+            with mock.patch.object(core, "PLAYLIST_PAGE_SIZE", 2):
+                playlists = api.get_playlists()
+            self.assertEqual([p["id"] for p in playlists], ["pl3", "pl2", "pl1"])
+            self.assertEqual([r["_start"][0] for r in mock_srv.playlist_requests], ["0", "2"])
+            self.assertTrue(all(r["_sort"] == ["name"] for r in mock_srv.playlist_requests))
+
+            playlist = api.get_playlist("pl1")
+            self.assertEqual(playlist["name"], "Road Trip")
+            with self.assertRaises(core.ApiError) as ctx:
+                api.get_playlist("missing")
+            self.assertEqual(ctx.exception.status, 404)
+
+            with mock.patch.object(core, "SONG_PAGE_SIZE", 2):
+                tracks = api.get_playlist_tracks("pl1")
+            self.assertEqual([t["id"] for t in tracks], ["sg0", "sga", "sg0"])
+            self.assertEqual([t["mediaFileId"] for t in tracks], ["sg0", "sga", "sg0"])
+            self.assertEqual(tracks[0]["playlistTrackId"], "1")
+            self.assertEqual([r["_start"][0] for r in mock_srv.playlist_track_requests], ["0", "2"])
+            self.assertTrue(all(r["_sort"] == ["id"] for r in mock_srv.playlist_track_requests))
+            self.assertEqual(api.get_playlist_tracks("pl2"), [])
+            with self.assertRaises(core.ApiError) as ctx:
+                api.get_playlist_tracks("missing")
+            self.assertEqual(ctx.exception.status, 404)
+
+    def test_playlist_cover_url_and_bytes(self):
+        with MockNavidrome() as mock_srv:
+            api = core.ApiClient(
+                mock_srv.url,
+                mock_srv.username,
+                mock_srv.password,
+                token=mock_srv.valid_token,
+                subsonic_salt="abc123",
+                subsonic_token=_md5(mock_srv.password + "abc123"),
+            )
+            playlist = {"id": "pl1", "imageHash": "h456", "name": "x"}
+            url = api.cover_url(playlist, size=300, kind="playlist")
+            q = parse_qs(urlsplit(url).query)
+            self.assertEqual(q["id"], ["pl-pl1_h456"])
+            self.assertEqual(q["size"], ["300"])
+            self.assertEqual(q["square"], ["true"])
+            self.assertEqual(api.cover_bytes(playlist, kind="playlist"), b"PNG:pl-pl1_h456")
+            url2 = api.cover_url({"id": "pl2"}, kind="playlist")
+            self.assertEqual(parse_qs(urlsplit(url2).query)["id"], ["pl-pl2"])
 
     def test_cover_url_and_bytes(self):
         with MockNavidrome() as mock_srv:
@@ -618,6 +853,14 @@ class ShareTests(unittest.TestCase):
             with mock.patch.object(api, "_get_bytes", return_value=(b"<html>nope</html>", {}, 200)):
                 with self.assertRaises(core.ApiError):
                     api.fetch_share_m3u(f"{mock_srv.url}/public/nope")
+
+    def test_create_share_accepts_playlist_id(self):
+        with MockNavidrome() as mock_srv:
+            api = self._api(mock_srv)
+            share = api.create_share("pl1", description="Road Trip", downloadable=False)
+            self.assertEqual(share["album_id"], "pl1")
+            text = api.fetch_share_m3u(share["url"])
+            self.assertIn("#EXTM3U", text)
 
 
 if __name__ == "__main__":

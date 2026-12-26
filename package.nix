@@ -139,7 +139,7 @@ stdenv.mkDerivation (finalAttrs: {
   '';
 
   meta = {
-    description = "Rofi-style Navidrome album picker for Wayland (AI vibecoded slop)";
+    description = "Rofi-style Navidrome album and playlist picker for Wayland (AI vibecoded slop)";
     homepage = "https://github.com/ProggerX/nd3u";
     mainProgram = "nd3u";
     platforms = lib.platforms.linux;

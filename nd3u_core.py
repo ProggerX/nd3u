@@ -26,6 +26,7 @@ USER_AGENT = f"{APP_NAME}/{APP_VERSION}"
 REQUEST_TIMEOUT = 20.0
 
 ALBUM_PAGE_SIZE = 500
+PLAYLIST_PAGE_SIZE = 500
 SONG_PAGE_SIZE = 500
 DEFAULT_COVER_SIZE = 300
 SUBSONIC_VERSION = "1.16.1"
@@ -340,6 +341,45 @@ def album_search_text(album: dict[str, Any]) -> str:
     return " ".join(str(c) for c in chunks if c is not None).casefold()
 
 
+def playlist_name(playlist: dict[str, Any]) -> str:
+    value = playlist.get("name")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return "Untitled Playlist"
+
+
+def playlist_owner(playlist: dict[str, Any]) -> str:
+    for key in ("ownerName", "owner", "username"):
+        value = playlist.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def playlist_track_count(playlist: dict[str, Any]) -> int:
+    value = playlist.get("songCount")
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        count = -1
+    if count < 0:
+        tracks = playlist.get("tracks")
+        count = len(tracks) if isinstance(tracks, list) else 0
+    return count
+
+
+def playlist_search_text(playlist: dict[str, Any]) -> str:
+    """Text used for local fuzzy-ish token search in the playlist popup view."""
+    chunks: list[Any] = [
+        playlist_name(playlist),
+        playlist.get("comment"),
+        playlist.get("ownerName"),
+        playlist.get("owner"),
+        playlist.get("username"),
+    ]
+    return " ".join(str(c) for c in chunks if c is not None).casefold()
+
+
 def sanitize_filename(value: str, fallback: str = "playlist", max_length: int = 140) -> str:
     """Turn arbitrary album/artist text into a safe single filename stem."""
     text = clean_line(value)
@@ -357,9 +397,29 @@ def playlist_filename(album: dict[str, Any]) -> str:
     return f"{stem}.m3u"
 
 
-def cover_cache_key(album: dict[str, Any], size: int = DEFAULT_COVER_SIZE) -> str:
-    image_hash = album.get("imageHash") or ""
-    raw = f"{album.get('id', '')}|{image_hash}|{size}"
+def playlist_m3u_filename(playlist: dict[str, Any]) -> str:
+    stem = sanitize_filename(playlist_name(playlist), fallback="playlist", max_length=140)
+    return f"{stem}.m3u"
+
+
+def _cover_prefix(kind: str) -> str:
+    return {
+        "album": "al",
+        "playlist": "pl",
+        "al": "al",
+        "pl": "pl",
+    }.get(str(kind), str(kind))
+
+
+def cover_cache_key(
+    item: dict[str, Any], size: int = DEFAULT_COVER_SIZE, *, kind: str = "album"
+) -> str:
+    image_hash = item.get("imageHash") or ""
+    prefix = _cover_prefix(kind)
+    if prefix == "al":
+        raw = f"{item.get('id', '')}|{image_hash}|{size}"
+    else:
+        raw = f"{prefix}|{item.get('id', '')}|{image_hash}|{size}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40]
 
 
@@ -367,27 +427,86 @@ def cover_cache_key(album: dict[str, Any], size: int = DEFAULT_COVER_SIZE) -> st
 # M3U generation
 
 
-def build_m3u(album: dict[str, Any], tracks: Iterable[dict[str, Any]], api: "ApiClient") -> str:
-    """Build an Extended M3U with authenticated Navidrome stream URLs."""
-    title = clean_line(album_name(album))
-    lines = ["#EXTM3U", f"#PLAYLIST:{title}"]
+def _build_m3u(
+    title: str,
+    tracks: Iterable[dict[str, Any]],
+    api: "ApiClient",
+    fallback_artist: str,
+) -> str:
+    lines = ["#EXTM3U", f"#PLAYLIST:{clean_line(title)}"]
     for song in tracks:
         if not isinstance(song, dict):
             continue
         song_id = song.get("id")
         if not song_id:
             continue
-        artist = clean_line(song.get("artist") or song.get("albumArtist") or album_artist(album))
+        artist = clean_line(
+            song.get("artist") or song.get("albumArtist") or fallback_artist or "Unknown Artist"
+        )
         song_title = clean_line(song.get("title") or "Untitled")
         lines.append(f"#EXTINF:{format_duration(song.get('duration'))},{artist} - {song_title}")
         lines.append(api.stream_url(str(song_id)))
     return "\n".join(lines) + "\n"
 
 
+def build_m3u(album: dict[str, Any], tracks: Iterable[dict[str, Any]], api: "ApiClient") -> str:
+    """Build an Extended M3U with authenticated Navidrome stream URLs."""
+    return _build_m3u(album_name(album), tracks, api, album_artist(album))
+
+
+def build_playlist_m3u(
+    playlist: dict[str, Any], tracks: Iterable[dict[str, Any]], api: "ApiClient"
+) -> str:
+    """Build an Extended M3U for a Navidrome playlist's tracks."""
+    return _build_m3u(playlist_name(playlist), tracks, api, "Unknown Artist")
+
+
+def normalize_playlist_track(track: dict[str, Any]) -> dict[str, Any]:
+    """Return a playlist entry as a song-shaped dict with its media file id.
+
+    Navidrome's native playlist track API uses ``id`` for the playlist entry
+    position and ``mediaFileId`` for the song id. Subsonic-style entries use
+    ``id`` directly. Normalizing here keeps duplicate songs in playlists and
+    lets M3U generation use the media file id.
+    """
+    song = dict(track)
+    nested = song.get("mediaFile")
+    nested_id = nested.get("id") if isinstance(nested, dict) else None
+    if isinstance(nested, dict):
+        merged = dict(nested)
+        merged.update({key: value for key, value in song.items() if key != "mediaFile"})
+        song = merged
+    media_id = song.get("mediaFileId")
+    if not media_id:
+        media_id = song.get("media_file_id")
+    if not media_id:
+        media_id = song.get("songId")
+    if not media_id:
+        media_id = nested_id
+    if media_id is not None and str(media_id):
+        media_id_str = str(media_id)
+        old_id = song.get("id")
+        if old_id not in (None, "") and str(old_id) != media_id_str:
+            song["playlistTrackId"] = old_id
+        song["mediaFileId"] = media_id_str
+        song["id"] = media_id_str
+    elif song.get("id") is not None:
+        song["id"] = str(song.get("id"))
+    return song
+
+
 def write_m3u_file(album: dict[str, Any], text: str, drops_dir: Path) -> Path:
     """Write the M3U into the drops directory with owner-only permissions."""
     ensure_private_dir(drops_dir)
     path = drops_dir / playlist_filename(album)
+    atomic_write_bytes(path, text.encode("utf-8"), mode=0o600)
+    return path
+
+
+def write_playlist_m3u_file(playlist: dict[str, Any], text: str, drops_dir: Path) -> Path:
+    """Write a playlist M3U into the drops directory with owner-only permissions."""
+    ensure_private_dir(drops_dir)
+    path = drops_dir / playlist_m3u_filename(playlist)
     atomic_write_bytes(path, text.encode("utf-8"), mode=0o600)
     return path
 
@@ -468,8 +587,10 @@ def prune_drop_files(drops_dir: Path, max_age_days: float = 14.0) -> None:
 class ApiClient:
     """Thread-safe client for Navidrome's native REST API + Subsonic streaming.
 
-    Auth uses POST /auth/login (JWT sent as X-ND-Authorization). Playlists use
-    Subsonic token auth URLs so external players can stream without headers.
+    Auth uses POST /auth/login (JWT sent as X-ND-Authorization). Generated M3U
+    files use Subsonic token auth URLs so external players can stream without
+    headers. Navidrome-side playlists are read via the native /api/playlist
+    endpoints alongside /api/album and /api/song.
     """
 
     def __init__(
@@ -659,6 +780,7 @@ class ApiClient:
         sort: str,
         order: str = "ASC",
         page_size: int,
+        dedupe: bool = True,
     ) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -681,7 +803,7 @@ class ApiClient:
                     continue
                 received += 1
                 item_id = item.get("id")
-                if isinstance(item_id, str) and item_id:
+                if dedupe and isinstance(item_id, str) and item_id:
                     if item_id in seen:
                         continue
                     seen.add(item_id)
@@ -725,6 +847,33 @@ class ApiClient:
         )
         return tracks
 
+    def get_playlists(self) -> list[dict[str, Any]]:
+        """Fetch every Navidrome playlist visible to the user, sorted by name."""
+        playlists = self._get_paginated(
+            "/api/playlist", {}, sort="name", order="ASC", page_size=PLAYLIST_PAGE_SIZE
+        )
+        return [p for p in playlists if isinstance(p.get("id"), str) and p["id"]]
+
+    def get_playlist(self, playlist_id: str) -> dict[str, Any]:
+        ident = urllib.parse.quote(str(playlist_id), safe="")
+        data, _ = self._get_json(f"/api/playlist/{ident}")
+        if not isinstance(data, dict):
+            raise ApiError("The server returned an unexpected playlist response.")
+        return data
+
+    def get_playlist_tracks(self, playlist_id: str) -> list[dict[str, Any]]:
+        """Fetch a playlist's tracks in playlist order as song-shaped dicts."""
+        ident = urllib.parse.quote(str(playlist_id), safe="")
+        raw_tracks = self._get_paginated(
+            f"/api/playlist/{ident}/tracks",
+            {},
+            sort="id",
+            order="ASC",
+            page_size=SONG_PAGE_SIZE,
+            dedupe=False,
+        )
+        return [normalize_playlist_track(track) for track in raw_tracks if isinstance(track, dict)]
+
     # -- Subsonic URLs used by playlists and artwork -------------------------
 
     def _subsonic_query(self) -> dict[str, str]:
@@ -746,21 +895,27 @@ class ApiClient:
         params["format"] = "raw"
         return self.server + "/rest/stream?" + urllib.parse.urlencode(params)
 
-    def cover_url(self, album: dict[str, Any], size: int = DEFAULT_COVER_SIZE) -> str:
-        album_id = album.get("id")
-        if not album_id:
-            raise ValueError("Album is missing an id.")
-        cover_id = f"al-{album_id}"
-        image_hash = album.get("imageHash")
+    def cover_url(
+        self, item: dict[str, Any], size: int = DEFAULT_COVER_SIZE, *, kind: str = "album"
+    ) -> str:
+        item_id = item.get("id")
+        if not item_id:
+            label = "Playlist" if kind in ("playlist", "pl") else "Album"
+            raise ValueError(f"{label} is missing an id.")
+        prefix = _cover_prefix(kind)
+        cover_id = f"{prefix}-{item_id}"
+        image_hash = item.get("imageHash")
         if isinstance(image_hash, str) and image_hash:
             cover_id += f"_{image_hash}"
         params = self._subsonic_query()
         params.update({"id": cover_id, "size": str(int(size)), "square": "true"})
         return self.server + "/rest/getCoverArt?" + urllib.parse.urlencode(params)
 
-    def cover_bytes(self, album: dict[str, Any], size: int = DEFAULT_COVER_SIZE) -> bytes:
-        """Download square cover art bytes for an album."""
-        url = self.cover_url(album, size)
+    def cover_bytes(
+        self, item: dict[str, Any], size: int = DEFAULT_COVER_SIZE, *, kind: str = "album"
+    ) -> bytes:
+        """Download square cover art bytes for an album or playlist."""
+        url = self.cover_url(item, size, kind=kind)
         try:
             data, headers, _ = self._get_bytes(url, accept="image/*")
         except urllib.error.HTTPError as exc:
@@ -827,7 +982,7 @@ class ApiClient:
         expires: str | None = None,
         downloadable: bool = False,
     ) -> dict[str, Any]:
-        """Create a Navidrome share for an album and return the share record."""
+        """Create a Navidrome share for an album or playlist and return the share record."""
         params: dict[str, Any] = {
             "id": str(album_id),
             "downloadable": "true" if downloadable else "false",
