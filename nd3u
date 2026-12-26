@@ -104,6 +104,9 @@ def _copy_to_clipboard(text: str) -> tuple[bool, str]:
     errors: list[str] = []
     successes: list[str] = []
     seen: set[tuple[str, ...]] = set()
+    # wl-clipboard 2.3+ sniffs contents and tags #EXTM3U as audio/x-mpegurl,
+    # which hides it from text-only apps and clipboard menus. Force plain text.
+    wl_copy = ["wl-copy", "--type", "text/plain;charset=utf-8"]
 
     def try_copy(cmd: list[str]) -> bool:
         key = tuple(cmd)
@@ -136,14 +139,14 @@ def _copy_to_clipboard(text: str) -> tuple[bool, str]:
     wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
     x11 = bool(os.environ.get("DISPLAY"))
     if wayland:
-        try_copy(["wl-copy"])
+        try_copy(wl_copy)
     if x11:
         if not try_copy(["xclip", "-selection", "clipboard"]):
             try_copy(["xsel", "--clipboard", "--input"])
     if not successes:
         # No usable session-specific backend; fall back to whatever exists.
         for cmd in (
-            ["wl-copy"],
+            wl_copy,
             ["xclip", "-selection", "clipboard"],
             ["xsel", "--clipboard", "--input"],
             ["pbcopy"],

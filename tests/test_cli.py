@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +61,38 @@ class CliHelperTests(unittest.TestCase):
             "Playlist · 1 track",
         )
         self.assertEqual(mod._playlist_display(playlist), "Road Trip (tester)")
+
+
+class ClipboardTests(unittest.TestCase):
+    def test_wayland_copy_forces_plain_text_mime(self):
+        mod = load_nd3u_module()
+        calls: list[tuple[list[str], dict]] = []
+
+        def fake_which(name: str) -> str | None:
+            return f"/usr/bin/{name}" if name in {"wl-copy", "xclip"} else None
+
+        def fake_run(cmd: list[str], **kwargs):
+            calls.append((cmd, kwargs))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        env = {"WAYLAND_DISPLAY": "wayland-1", "DISPLAY": ":0"}
+        with (
+            mock.patch.object(mod.shutil, "which", side_effect=fake_which),
+            mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
+            mock.patch.dict(mod.os.environ, env, clear=True),
+        ):
+            ok, detail = mod._copy_to_clipboard("#EXTM3U\n#PLAYLIST:Test\n")
+
+        self.assertTrue(ok)
+        self.assertEqual(detail, "wl-copy, xclip")
+        self.assertEqual(
+            [cmd for cmd, _ in calls],
+            [
+                ["wl-copy", "--type", "text/plain;charset=utf-8"],
+                ["xclip", "-selection", "clipboard"],
+            ],
+        )
+        self.assertEqual(calls[0][1]["input"], b"#EXTM3U\n#PLAYLIST:Test\n")
 
 
 class CliPlaylistIntegrationTests(unittest.TestCase):
