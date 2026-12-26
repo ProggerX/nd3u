@@ -16,6 +16,7 @@ pkgs.mkShell {
     pkgs.gobject-introspection
     pkgs.adwaita-icon-theme
     pkgs.gsettings-desktop-schemas
+    pkgs.fzf
     pkgs.wl-clipboard
     pkgs.xclip
     pkgs.librsvg

@@ -12,7 +12,7 @@ A small rofi-style Navidrome album picker for Wayland.
 - On Wayland it opens as a **layer-shell popup** (centered, undecorated, keyboard-grabbed).
 - Type to search; albums are shown in a compact cover grid.
 - **Drag a cover into a music player** to drop a playable `.m3u`.
-- **Click an album or press Enter** to copy the M3U text to the clipboard and close the popup.
+- **Click an album or press Enter** to copy the M3U text to the clipboard and close the popup (or print it to stdout with `--stdout`).
 - **Share** checkbox: copy/drop a public Navidrome share M3U instead of a private token URL.
 - Logging in / server settings use a **regular window**, not the popup.
 - Credentials are saved on first launch to `$XDG_CONFIG_HOME/nd3u/config.json` with mode `600`.
@@ -35,7 +35,8 @@ configuration, add `github:ProggerX/nd3u` as a flake input and install
 
 The packaged `nd3u` wrapper bundles Python/PyGObject, GTK4, libadwaita,
 gtk4-layer-shell, GSettings schemas, the Adwaita/GTK icon themes, SVG and WebP
-gdk-pixbuf loaders, and `wl-clipboard` / `xclip` / `xsel` for clipboard copies.
+gdk-pixbuf loaders, `fzf` for `--cli`, and `wl-clipboard` / `xclip` / `xsel`
+for clipboard copies.
 
 `shell.nix` still works for legacy `nix-shell`:
 
@@ -47,7 +48,7 @@ nix-shell --run ./nd3u
 
 First launch opens a regular “Connect to Navidrome” window. After a successful login the layer-shell album popup opens.
 
-Outside Nix you need Python 3 with PyGObject, GTK 4, libadwaita, gdk-pixbuf, and (on Wayland) gtk4-layer-shell with its typelib installed. Copying uses `wl-copy` (wl-clipboard) on Wayland, or `xclip` / `xsel` on X11.
+Outside Nix you need Python 3 with PyGObject, GTK 4, libadwaita, gdk-pixbuf, and (on Wayland) gtk4-layer-shell with its typelib installed; `--cli` also needs `fzf`. Copying uses `wl-copy` (wl-clipboard) on Wayland, and `xclip` / `xsel` on X11 (on Wayland with XWayland nd3u writes both clipboards).
 
 ## Using the popup
 
@@ -162,6 +163,10 @@ No GUI needed; uses the saved config/env:
 ./nd3u --print-m3u <ALBUM_ID> | mpv --playlist=-
 ./nd3u --configure          # open the regular server-settings window
 ./nd3u --window             # force a normal picker window
+
+./nd3u --stdout             # print the picked M3U to stdout on Enter/click
+./nd3u --cli                # use fzf in the terminal instead of the GTK GUI
+./nd3u --cli --stdout | mpv --playlist=-   # fzf picker piped to a player
 ```
 
 ## Tests

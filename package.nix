@@ -20,12 +20,14 @@
   wl-clipboard,
   xclip,
   xsel,
+  fzf,
 }:
 
 let
   python = python3.withPackages (ps: [ ps.pygobject3 ]);
 
-  clipboardTools = [
+  runtimeTools = [
+    fzf
     wl-clipboard
     xclip
     xsel
@@ -117,7 +119,7 @@ stdenv.mkDerivation (finalAttrs: {
 
   preFixup = ''
     gappsWrapperArgs+=(
-      --prefix PATH : "${lib.makeBinPath clipboardTools}"
+      --prefix PATH : "${lib.makeBinPath runtimeTools}"
       --prefix XDG_DATA_DIRS : "${
         lib.makeSearchPath "share" [
           adwaita-icon-theme

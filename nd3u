@@ -88,29 +88,24 @@ def _short_path(path: Path) -> str:
 
 
 def _copy_to_clipboard(text: str) -> tuple[bool, str]:
-    """Copy UTF-8 text to the clipboard using the first working tool."""
-    candidates: list[list[str]] = []
-    if os.environ.get("WAYLAND_DISPLAY"):
-        candidates.append(["wl-copy"])
-    candidates.extend(
-        [
-            ["xclip", "-selection", "clipboard"],
-            ["xsel", "--clipboard", "--input"],
-            ["wl-copy"],
-            ["pbcopy"],
-            ["clip.exe"],
-        ]
-    )
-    errors: list[str] = []
-    seen: set[tuple[str, ...]] = set()
+    """Copy UTF-8 text to the clipboard using available session backends.
+
+    On Wayland with XWayland both the Wayland and X11 clipboards are written,
+    so native Wayland apps and X11/XWayland apps (including terminals) see the
+    copied text.
+    """
     payload = text.encode("utf-8")
-    for cmd in candidates:
+    errors: list[str] = []
+    successes: list[str] = []
+    seen: set[tuple[str, ...]] = set()
+
+    def try_copy(cmd: list[str]) -> bool:
         key = tuple(cmd)
         if key in seen:
-            continue
+            return False
         seen.add(key)
         if shutil.which(cmd[0]) is None:
-            continue
+            return False
         try:
             # stdout/stderr must not be pipes: wl-copy and xclip fork a child
             # that keeps owning the selection and inherits open descriptors.
@@ -121,16 +116,55 @@ def _copy_to_clipboard(text: str) -> tuple[bool, str]:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=3,
+                start_new_session=True,
             )
         except Exception as exc:
             errors.append(f"{cmd[0]}: {exc}")
-            continue
+            return False
         if proc.returncode == 0:
-            return True, cmd[0]
+            successes.append(cmd[0])
+            return True
         errors.append(f"{cmd[0]}: exit {proc.returncode}")
+        return False
+
+    wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+    x11 = bool(os.environ.get("DISPLAY"))
+    if wayland:
+        try_copy(["wl-copy"])
+    if x11:
+        if not try_copy(["xclip", "-selection", "clipboard"]):
+            try_copy(["xsel", "--clipboard", "--input"])
+    if not successes:
+        # No usable session-specific backend; fall back to whatever exists.
+        for cmd in (
+            ["wl-copy"],
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+            ["pbcopy"],
+            ["clip.exe"],
+        ):
+            if try_copy(cmd):
+                break
+    if successes:
+        return True, ", ".join(successes)
     if not errors:
         return False, "install wl-clipboard or xclip"
     return False, "; ".join(errors)
+
+
+def _print_m3u_to_stdout(text: str) -> tuple[bool, str]:
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except (BrokenPipeError, OSError, ValueError) as exc:
+        return False, f"stdout: {exc}"
+    return True, "stdout"
+
+
+def _deliver_m3u(text: str, use_stdout: bool) -> tuple[bool, str]:
+    if use_stdout:
+        return _print_m3u_to_stdout(text)
+    return _copy_to_clipboard(text)
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +214,17 @@ def _cli_api() -> ApiClient | None:
     return api
 
 
+def _album_tsv_line(album: dict[str, Any]) -> str:
+    fields = [
+        str(album.get("id") or ""),
+        album_artist(album),
+        album_name(album),
+        album_year(album),
+        str(album.get("songCount") or ""),
+    ]
+    return "\t".join(f.replace("\t", " ").replace("\r", " ").replace("\n", " ") for f in fields)
+
+
 def _cli_list_albums() -> int:
     api = _cli_api()
     if api is None:
@@ -190,14 +235,7 @@ def _cli_list_albums() -> int:
         print(f"nd3u: {exc}", file=sys.stderr)
         return 1
     for album in albums:
-        fields = [
-            str(album.get("id") or ""),
-            album_artist(album),
-            album_name(album),
-            album_year(album),
-            str(album.get("songCount") or ""),
-        ]
-        print("\t".join(f.replace("\t", " ").replace("\n", " ") for f in fields))
+        print(_album_tsv_line(album))
     return 0
 
 
@@ -213,6 +251,95 @@ def _cli_print_m3u(album_id: str) -> int:
         print(f"nd3u: {exc}", file=sys.stderr)
         return 1
     sys.stdout.write(text)
+    return 0
+
+
+def _album_display(album: dict[str, Any]) -> str:
+    artist = album_artist(album)
+    name = album_name(album)
+    year = album_year(album)
+    label = f"{artist} - {name}"
+    if year:
+        label += f" ({year})"
+    return label
+
+
+def _resolve_fzf_album(selection: str, albums: list[dict[str, Any]]) -> dict[str, Any] | None:
+    lines = selection.splitlines()
+    line = lines[0] if lines else ""
+    if not line.strip():
+        return None
+    by_id = {album.get("id"): album for album in albums if isinstance(album.get("id"), str)}
+    candidate = line.split("\t", 1)[0].strip()
+    album = by_id.get(candidate) or by_id.get(line.strip())
+    if album is not None:
+        return album
+    for entry in albums:
+        if line in (
+            _album_tsv_line(entry),
+            _album_display(entry),
+            f"{album_artist(entry)} - {album_name(entry)}",
+        ):
+            return entry
+    return None
+
+
+def _cli_pick(args: argparse.Namespace) -> int:
+    api = _cli_api()
+    if api is None:
+        return 1
+    try:
+        albums = api.get_albums()
+    except Nd3uError as exc:
+        print(f"nd3u: {exc}", file=sys.stderr)
+        return 1
+    if not albums:
+        print("nd3u: no albums found.", file=sys.stderr)
+        return 1
+    fzf = shutil.which("fzf")
+    if fzf is None:
+        print("nd3u: fzf not found in PATH (install fzf to use --cli).", file=sys.stderr)
+        return 1
+    lines = [_album_tsv_line(album) for album in albums]
+    cmd = [
+        fzf,
+        "--delimiter=\t",
+        "--with-nth=2..",
+        "--nth=2..",
+        "--prompt=Album > ",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input="\n".join(lines) + "\n",
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except KeyboardInterrupt:
+        return 130
+    except OSError as exc:
+        print(f"nd3u: could not run fzf: {exc}", file=sys.stderr)
+        return 1
+    if proc.returncode != 0:
+        return proc.returncode if proc.returncode > 0 else 1
+    album = _resolve_fzf_album(proc.stdout, albums)
+    if album is None:
+        print("nd3u: could not determine selected album.", file=sys.stderr)
+        return 1
+    album_id = album.get("id")
+    try:
+        tracks = api.get_album_tracks(str(album_id))
+        text = build_m3u(album, tracks, api)
+    except Nd3uError as exc:
+        print(f"nd3u: {exc}", file=sys.stderr)
+        return 1
+    ok, detail = _deliver_m3u(text, bool(args.stdout))
+    if not ok:
+        action = "write M3U to stdout" if args.stdout else "copy M3U"
+        print(f"nd3u: couldn't {action}: {detail}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1793,11 +1920,15 @@ flowbox.album-flow > flowboxchild:selected {
             if err is not None or text is None:
                 self.show_toast(f"Couldn't copy M3U: {err if err is not None else 'unknown error'}")
                 return
-            ok, detail = _copy_to_clipboard(text)
+            ok, detail = _deliver_m3u(text, bool(self.cli_args.stdout))
             if not ok:
-                self.show_toast(f"Couldn't copy M3U: {detail}")
+                action = "write M3U to stdout" if self.cli_args.stdout else "copy M3U"
+                self.show_toast(f"Couldn't {action}: {detail}")
                 return
-            _debug("copied M3U to clipboard:", "share" if shared else "private")
+            if self.cli_args.stdout:
+                _debug("wrote M3U to stdout:", "share" if shared else "private")
+            else:
+                _debug("copied M3U to clipboard:", "share" if shared else "private")
             self.close()
 
     class Nd3uApplication(Adw.Application):
@@ -2023,6 +2154,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="force a normal window instead of the Wayland layer-shell popup",
     )
     parser.add_argument(
+        "--stdout",
+        action="store_true",
+        help="print the selected album's M3U to stdout on Enter/click instead of copying it",
+    )
+    parser.add_argument(
+        "--cli",
+        action="store_true",
+        help="use an fzf-based terminal picker instead of the GTK GUI",
+    )
+    parser.add_argument(
         "--configure",
         action="store_true",
         help="open the regular server settings window on launch",
@@ -2055,6 +2196,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cli_list_albums()
     if args.print_m3u:
         return _cli_print_m3u(args.print_m3u)
+    if args.cli:
+        return _cli_pick(args)
     try:
         return gui_main(args)
     except ImportError as exc:
