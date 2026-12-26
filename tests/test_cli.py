@@ -121,7 +121,7 @@ class CliPlaylistIntegrationTests(unittest.TestCase):
             bin_dir.mkdir()
             fake_fzf = bin_dir / "fzf"
             fake_fzf.write_text(
-                "#!/usr/bin/env python3\n"
+                f"#!{sys.executable}\n"
                 "import sys\n"
                 "lines = [line for line in sys.stdin.read().splitlines() if line.strip()]\n"
                 "print(next(line for line in lines if 'Road Trip' in line))\n",
